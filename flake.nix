@@ -883,11 +883,17 @@
         # is a handle someone chose, and is the key by itself: launches with
         # the same MICROVM_NAME share an agent home, whatever their WORK_DIR —
         # and with it everything derived from its path below (-cri, -store,
-        # -egress). An ephemeral launch does not use it, but its egress logs
-        # still go beside it (EGRESS_DIR below): they are the record of what
-        # the launch did, and outlive it on purpose.
+        # -egress). A name gets a directory of its own, by-name/<name>/, with
+        # the home in it: its siblings (home-egress, home-cri, home-store) are
+        # then names no other name can produce. Beside the home in the data
+        # dir they could be another name's home (a launch named review-cri
+        # would take review's container storage as its agent home), and
+        # by-name is no default home's name, which end in 12 hex digits. An
+        # ephemeral launch does not use it, but its egress logs still go
+        # beside it (EGRESS_DIR below): they are the record of what the
+        # launch did, and outlive it on purpose.
         if [ -n "''${MICROVM_NAME:-}" ]; then
-          PROJECT_HOME="$DATA_HOME/${dataDirName}/$NAME"
+          PROJECT_HOME="$DATA_HOME/${dataDirName}/by-name/$NAME/home"
         else
           WORK_HASH="$(echo -n "$WORK" | sha256sum | cut -c1-12)"
           PROJECT_HOME="$DATA_HOME/${dataDirName}/$NAME-$WORK_HASH"

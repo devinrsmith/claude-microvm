@@ -337,15 +337,28 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
      && grep -qF -- "-name my-proj.v2-claude-vm" $L/qemu.sh && grep -qF "microvm@my-proj.v2-claude-vm" $L/qemu.sh; then
     ok "MICROVM_NAME: instance.json's name and vmId, QEMU's -name and the process title"
   else bad "named launch: rc $(cat $L/rc): $(jq -c '{name, vmId}' $NJ 2>/dev/null)"; cat $L/out >&2; fi
-  [ "$(jq -r .agentHome $NJ)" = "$TMPDIR/data/claude-microvm/my-proj.v2" ] \
-    && ok "...the default agent home, <name> alone, with no hash" || bad "named agent home: $(jq -r .agentHome $NJ)"
+  [ "$(jq -r .agentHome $NJ)" = "$TMPDIR/data/claude-microvm/by-name/my-proj.v2/home" ] \
+    && ok "...the default agent home, by-name/<name>/home, with no hash" || bad "named agent home: $(jq -r .agentHome $NJ)"
   # The name is the agent home's key: another project under the same name gets
   # the same one. Without a name, the default is still per project.
   mkdir -p $TMPDIR/elsewhere
   launch named2 MICROVM_NAME=my-proj.v2 AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data WORK_DIR=$TMPDIR/elsewhere
-  [ "$(jq -r .agentHome $TMPDIR/named2/instance.json)" = "$TMPDIR/data/claude-microvm/my-proj.v2" ] \
+  [ "$(jq -r .agentHome $TMPDIR/named2/instance.json)" = "$TMPDIR/data/claude-microvm/by-name/my-proj.v2/home" ] \
     && ok "...shared by a launch with the same name on another project" \
     || bad "same name, other project: $(jq -r .agentHome $TMPDIR/named2/instance.json)"
+  # The agent home's siblings are -egress, -cri and -store. Names that differ
+  # by such a suffix must not let one launch's home be another's sibling:
+  # review-egress would otherwise be given review's egress logs as its home,
+  # review-cri its container storage disk, review-store its Nix store image.
+  _all=""
+  for n in review review-egress review-cri review-store; do
+    launch sib-$n MICROVM_NAME=$n AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
+    h=$(jq -r .agentHome $TMPDIR/sib-$n/instance.json 2>/dev/null || true)
+    _all="$_all $h $h-egress $h-cri $h-store"
+  done
+  if [ "$(printf '%s\n' $_all | wc -l)" = 16 ] && [ "$(printf '%s\n' $_all | sort -u | wc -l)" = 16 ]; then
+    ok "names that differ by -egress, -cri or -store keep apart: no launch's home is another's sibling"
+  else bad "agent homes and their siblings overlap: $_all"; fi
   launch unnamed AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
   [ "$(jq -r .agentHome $TMPDIR/unnamed/instance.json)" = "$TMPDIR/data/claude-microvm/w-$HASH" ] \
     && ok "without MICROVM_NAME, the default agent home is still <basename>-<hash of the work dir>" \
