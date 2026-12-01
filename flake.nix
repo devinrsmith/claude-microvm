@@ -85,6 +85,10 @@
       # bounds it is the launcher's check on the socket paths under it. The
       # launcher and the tools check against this one pattern.
       namespacePattern = "^[a-z][a-z0-9_]*(-[a-z0-9_]+)*$";
+      # ...and the names the default namespace uses, which fit the pattern but
+      # would put a launch half in the default one: claude_microvm for units,
+      # claude-microvm for the directory. A namespace is always apart from it.
+      namespaceReserved = "claude_microvm claude-microvm";
 
       # Tools for launches from outside the VM, flavor-independent since every
       # launch's instance dir is under the same root (per namespace); each is
@@ -96,6 +100,7 @@
         runtimeInputs = with pkgs; [ coreutils gnugrep jq procps socat util-linux ];
         text = ''
           ns_pattern=${lib.escapeShellArg namespacePattern}
+          ns_reserved=${lib.escapeShellArg namespaceReserved}
         '' + builtins.readFile ./scripts/microvm-instances.sh
           + builtins.readFile ./scripts/${name}.sh;
       };
@@ -231,8 +236,11 @@
         # everyone else's: with MICROVM_NAMESPACE=custom-namespace the units
         # are custom-namespace-<id>.*, in custom-namespace.slice — nested, by
         # the dash, in custom.slice — and the instance dir is
-        # $XDG_RUNTIME_DIR/custom-namespace/vms/<id>/. microvm-list and
-        # microvm-stop read the same variable, and only the variable: it is
+        # $XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/. The directory
+        # carries a microvm- prefix because $XDG_RUNTIME_DIR is shared with
+        # other programs' own (systemd, pulse, gnupg, doc), and a bare
+        # namespace could name one of theirs, which this launcher then chmods.
+        # microvm-list and microvm-stop read the same variable, and only the variable: it is
         # for tools that run launches of their own, not an everyday option.
         # Unset, the names are the ones that predate it: claude_microvm for
         # units, claude-microvm for the directory. One namespace for both, so
@@ -245,8 +253,14 @@
             echo "       joined by single dashes, starting with a letter" >&2
             exit 1
           fi
+          case " ${namespaceReserved} " in
+            *" $NAMESPACE "*)
+              echo "error: MICROVM_NAMESPACE=$NAMESPACE is a name the default namespace uses; a namespace is" >&2
+              echo "       always apart from it, so choose another" >&2
+              exit 1 ;;
+          esac
           UNIT_NS="$NAMESPACE"
-          RUNTIME_NS="$NAMESPACE"
+          RUNTIME_NS="microvm-$NAMESPACE"
         else
           UNIT_NS="claude_microvm"
           RUNTIME_NS="claude-microvm"
@@ -543,8 +557,12 @@
         # for lying inside the work share: a project beside ~/.my-agent-home
         # is inside that parent ($HOME) and is no overlap.
         _DATA_DIR="$(realpath -m "''${XDG_DATA_HOME:-$HOME/.local/share}/${dataDirName}")"
-        # Every launch's instance dir, its guest/env with API keys among them.
-        _RUNTIME_ROOT="$(realpath -m "$RUNTIME/claude-microvm")"
+        # Every launch's instance dir, its guest/env with API keys among them:
+        # the default root, and this launch's namespace's, which a namespaced
+        # guest has as little business in. Both, since a namespaced guest has
+        # none in the default launches' keys either.
+        _RUNTIME_ROOTS=("$(realpath -m "$RUNTIME/claude-microvm")")
+        if [ -n "$NAMESPACE" ]; then _RUNTIME_ROOTS+=("$(realpath -m "$RUNTIME/$RUNTIME_NS")"); fi
         _STATE_IN=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then _STATE_IN+=("$(dirname "$(realpath -m "$AGENT_HOME")")"); fi
         # "" for WORK=/, so that "$_W"/* matches every absolute path.
@@ -564,8 +582,10 @@
         # The runtime root holds every running launch's env file, API keys and
         # all: a work share overlapping it would hand them to this guest. Not
         # one layout anyone relied on, so refused whatever the mode.
-        case "$_RUNTIME_ROOT/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
-        case "$_W/" in "$_RUNTIME_ROOT"/*) echo "error: WORK_DIR=$WORK is inside $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+        for _r in "''${_RUNTIME_ROOTS[@]}"; do
+          case "$_r/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+          case "$_W/" in "$_r"/*) echo "error: WORK_DIR=$WORK is inside $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+        done
         # --- Extra shares (claude-vm.shares) ---
         # The guest declares them, so QEMU expects each one's socket: each must
         # be given its host directory, SHARE_<NAME>, or the VM could not start.
@@ -579,7 +599,7 @@
         _SHARE_HOST=()
         # What a share may not lie inside: the data dir and the runtime root,
         # and an explicit AGENT_HOME with the siblings beside it.
-        _STATE_INSIDE=("$_DATA_DIR" "$_RUNTIME_ROOT")
+        _STATE_INSIDE=("$_DATA_DIR" "''${_RUNTIME_ROOTS[@]}")
         if [ -n "''${AGENT_HOME:-}" ]; then
           _a="$(realpath -m "$AGENT_HOME")"
           _STATE_INSIDE+=("$_a" "$_a-egress" "$_a-cri" "$_a-store")
@@ -596,7 +616,7 @@
             exit 1
           fi
           _h="$(realpath "$_h")"
-          for _s in "''${_STATE_IN[@]}" "$_RUNTIME_ROOT"; do
+          for _s in "''${_STATE_IN[@]}" "''${_RUNTIME_ROOTS[@]}"; do
             case "$_s/" in "''${_h%/}"/*) echo "error: $_v=$_h contains $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
           for _s in "''${_STATE_INSIDE[@]}"; do
@@ -718,13 +738,14 @@
         # Everything this launch keeps for itself lives under one directory,
         # and every path below is derived from it:
         #
-        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor (<ns>/ under a namespace)
+        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor (microvm-<ns>/ under a namespace)
         #     vms/<id>/                          this launch; 0700, sticky
         #       guest/                           its own --readonly virtiofsd → /run/microvm
         #         env  ca-certs/  nix-db.sqlite  context/
         #       instance.json                    what this is, for tools that list VMs
         #       lock                             held for the launch's lifetime
         #       qmp.sock                         QEMU's control socket
+        #       winsize.in  winsize.out          the terminal's size, for the guest (with a terminal)
         #       work.sock  agent-home.sock  guest.sock   the three virtiofsd
         #       egress.port  egress.json         EGRESS_POLICY=shadow|enforce
         #
@@ -768,10 +789,10 @@
         # sun_path is 108 bytes, NUL included. The longest default is
         # /run/user/<uid>/claude-microvm/vms/<id>/agent-home.sock, 62 bytes for
         # a 4-digit uid, leaving room for longer uids and runtime dirs;
-        # tests/instance-share.nix checks a 7-digit uid's. A namespace takes
-        # the place of claude-microvm/ and has no length limit of its own, so
-        # this is also what bounds it: 59 characters under /run/user/<4-digit
-        # uid>. A runtime dir or namespace long enough to break it
+        # tests/instance-share.nix checks a 7-digit uid's. A namespace, with its
+        # microvm- prefix, takes the place of claude-microvm/ and has no length
+        # limit of its own, so this is also what bounds it: 51 characters under
+        # /run/user/<4-digit uid>. A runtime dir or namespace long enough to break it
         # would otherwise surface as QEMU or virtiofsd failing to bind, after
         # the daemons before it had started.
         for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "''${_SHARE_SOCK[@]}"; do
@@ -948,11 +969,17 @@
         # is a handle someone chose, and is the key by itself: launches with
         # the same MICROVM_NAME share an agent home, whatever their WORK_DIR —
         # and with it everything derived from its path below (-cri, -store,
-        # -egress). An ephemeral launch does not use it, but its egress logs
-        # still go beside it (EGRESS_DIR below): they are the record of what
-        # the launch did, and outlive it on purpose.
+        # -egress). A name gets a directory of its own, by-name/<name>/, with
+        # the home in it: its siblings (home-egress, home-cri, home-store) are
+        # then names no other name can produce. Beside the home in the data
+        # dir they could be another name's home (a launch named review-cri
+        # would take review's container storage as its agent home), and
+        # by-name is no default home's name, which end in 12 hex digits. An
+        # ephemeral launch does not use it, but its egress logs still go
+        # beside it (EGRESS_DIR below): they are the record of what the
+        # launch did, and outlive it on purpose.
         if [ -n "''${MICROVM_NAME:-}" ]; then
-          PROJECT_HOME="$DATA_HOME/${dataDirName}/$NAME"
+          PROJECT_HOME="$DATA_HOME/${dataDirName}/by-name/$NAME/home"
         else
           WORK_HASH="$(echo -n "$WORK" | sha256sum | cut -c1-12)"
           PROJECT_HOME="$DATA_HOME/${dataDirName}/$NAME-$WORK_HASH"
@@ -2006,6 +2033,67 @@ EOF
           _TIMEOUT_PID=$!
         fi
 
+        # --- The terminal's size, for the guest's console ---
+        # QEMU's virtconsole tells the guest no size (cols and rows are 0, and
+        # stay 0), so the console keeps the one its login asked the terminal
+        # for at boot: after a resize the agent still lays out for the old
+        # width, which mangles the screen and breaks lines copied off it. A
+        # watcher sends "rows cols" over a virtio-serial port of its own,
+        # org.agentvm.winsize (modules/console.nix applies it), once now and
+        # again on every SIGWINCH, which the terminal sends to this launch's
+        # process group. Host to guest only: the guest's side of the port
+        # goes to /dev/null, so nothing it writes there is read or can fill a
+        # pipe. Only with a terminal on stdin and stdout, which is what the
+        # console is; without one there is no size to send. Like the
+        # VM_TIMEOUT watcher, it closes its copies of the launch's locks and
+        # ends once they are free, so a launcher killed outright leaves it
+        # running no longer than the VM.
+        _WINSIZE_PID=""
+        # The port goes in beside the console; should microvm.nix ever emit it
+        # differently, the guest keeps its boot-time size, and says nothing
+        # worse than that.
+        if [ -t 0 ] && [ -t 1 ] && ! grep -qF -- "-device 'virtconsole,chardev=stdio'" ${runner}/bin/microvm-run; then
+          echo "warning: the QEMU command line has no console to put the size channel beside; the guest keeps the terminal size it booted with" >&2
+        elif [ -t 0 ] && [ -t 1 ]; then
+          _WINSIZE="$INSTANCE_DIR/winsize"
+          mkfifo -m 600 "$_WINSIZE.in"
+          ln -s /dev/null "$_WINSIZE.out"
+          _SED_ARGS+=(
+            -e "s|-device 'virtconsole,chardev=stdio'|& -chardev 'pipe,id=winsize,path=$_WINSIZE' -device 'virtserialport,chardev=winsize,name=org.agentvm.winsize'|"
+          )
+          exec {_TTY_FD}<&0
+          (
+            trap - EXIT
+            exec {_INSTANCE_LOCK_FD}>&-
+            if [ -n "''${_EPHEMERAL_LOCK_FD:-}" ]; then exec {_EPHEMERAL_LOCK_FD}<&-; fi
+            # Read-write, so the open never waits for QEMU to open the other
+            # end; what is written before it does waits in the pipe.
+            exec {_WINSIZE_FD}<>"$_WINSIZE.in"
+            _sent=""
+            _send_size() {
+              local size
+              size="$(${pkgs.coreutils}/bin/stty size <&"$_TTY_FD" 2>/dev/null)" || return 0
+              # A terminal that has no size yet says "0 0": nothing to send.
+              case "$size" in *[!0-9\ ]*|"0 "*|*" 0"|"") return 0 ;; esac
+              [ "$size" != "$_sent" ] || return 0
+              _sent="$size"
+              printf '%s\n' "$size" >&"$_WINSIZE_FD" 2>/dev/null || true
+            }
+            trap _send_size WINCH
+            _send_size
+            while :; do
+              [ -e "$INSTANCE_DIR/lock" ] || exit 0
+              if ${pkgs.util-linux}/bin/flock -n "$INSTANCE_DIR/lock" true 2>/dev/null; then exit 0; fi
+              # A wait, not a plain sleep, so a SIGWINCH is handled at once;
+              # the sleep keeps neither the pipe nor the terminal open.
+              sleep 1 {_WINSIZE_FD}>&- {_TTY_FD}<&- &
+              wait $! || true
+            done
+          ) </dev/null &
+          _WINSIZE_PID=$!
+          exec {_TTY_FD}<&-
+        fi
+
         # Held by QEMU alone (taken after the watcher above has forked, and
         # nothing else starts from here on), so the cleanup trap can tell when
         # QEMU has gone without letting go of the instance lock early.
@@ -2018,6 +2106,7 @@ EOF
         exec {_QEMU_LOCK_FD}>&-
         _QEMU_LOCK_FD=""
         _term_reset
+        if [ -n "$_WINSIZE_PID" ]; then kill "$_WINSIZE_PID" 2>/dev/null || true; fi
         if [ -n "$_TIMEOUT_PID" ]; then
           kill "$_TIMEOUT_PID" 2>/dev/null || true
           # 124, as timeout(1) exits, so a caller can tell a run cut short
@@ -2312,6 +2401,10 @@ EOF
           inherit pkgs lib;
           runner = self.packages.${system}.claude;
         };
+        launcher-winsize = import ./tests/launcher-winsize.nix {
+          inherit pkgs lib;
+          runner = self.packages.${system}.claude;
+        };
         extra-shares = import ./tests/extra-shares.nix {
           inherit pkgs lib;
           inherit (self.lib) mkRunner mkNixosConfig;
@@ -2322,8 +2415,9 @@ EOF
           package = self.packages.${system}.claude;
         };
       } // lib.optionalAttrs (system == "x86_64-linux") {
-        # Gives its VM a second ISA UART for the console, which only x86 has.
+        # Each gives its VM a second ISA UART for the console, which only x86 has.
         single-console = import ./tests/single-console.nix { inherit pkgs; };
+        console-size = import ./tests/console-size.nix { inherit pkgs; };
       } // {
         store-overlay-disk = import ./tests/store-overlay-disk.nix {
           inherit pkgs lib;

@@ -300,27 +300,54 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   [ -z "$(ls -A $RT/claude-microvm/vms 2>/dev/null)" ] || bad "longest-path launch left: $(ls -R $RT)"
 
   # The same, under the longest namespace that fits. A namespace has no length
-  # limit of its own; it replaces claude-microvm/ in every socket path, so the
-  # 107-byte limit on those is what bounds it: $RT/<ns>/vms/<id>/agent-home.sock
-  # is 34 bytes plus $RT and the namespace.
-  NS=$(printf 'n%.0s' $(seq 1 $((107 - 34 - ''${#RT}))))
+  # limit of its own; with its microvm- prefix it replaces claude-microvm/ in
+  # every socket path, so the 107-byte limit on those is what bounds it:
+  # $RT/microvm-<ns>/vms/<id>/agent-home.sock is 42 bytes plus $RT and the namespace.
+  NS=$(printf 'n%.0s' $(seq 1 $((107 - 42 - ''${#RT}))))
   launch longestns XDG_RUNTIME_DIR=$RT WORK_DIR=$TMPDIR/longprojectname MICROVM_NAMESPACE=$NS
   LJ=$TMPDIR/longestns/instance.json
   longest=$({ jq -r '.sockets[]' $LJ 2>/dev/null || true; } | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
   if [ "$(cat $TMPDIR/longestns/rc)" = 0 ] && [ -e $TMPDIR/longestns/started ] && [ "$longest" -le 107 ] \
-     && [ "$(jq -r .namespace $LJ)" = $NS ] && [ "$(jq -r .sockets.qmp $LJ)" = "$RT/$NS/vms/$(jq -r .id $LJ)/qmp.sock" ]; then
-    ok "...and under the longest MICROVM_NAMESPACE that fits (''${#NS} characters), in <ns>/vms/<id>: longest socket path $longest bytes, of 107"
+     && [ "$(jq -r .namespace $LJ)" = $NS ] && [ "$(jq -r .sockets.qmp $LJ)" = "$RT/microvm-$NS/vms/$(jq -r .id $LJ)/qmp.sock" ]; then
+    ok "...and under the longest MICROVM_NAMESPACE that fits (''${#NS} characters), in microvm-<ns>/vms/<id>: longest socket path $longest bytes, of 107"
   else bad "longest namespaced paths: rc $(cat $TMPDIR/longestns/rc), longest socket $longest"; cat $TMPDIR/longestns/out >&2; fi
-  [ -z "$(ls -A $RT/$NS/vms 2>/dev/null)" ] || bad "longest namespaced launch left: $(ls -R $RT)"
+  [ -z "$(ls -A $RT/microvm-$NS/vms 2>/dev/null)" ] || bad "longest namespaced launch left: $(ls -R $RT)"
   # One character more and a socket path is past the limit: refused, naming
   # the namespace, before any daemon starts.
   NS="''${NS}n"
   launch toolongns XDG_RUNTIME_DIR=$RT WORK_DIR=$TMPDIR/longprojectname MICROVM_NAMESPACE=$NS
   if [ "$(cat $TMPDIR/toolongns/rc)" != 0 ] && grep -q 'socket path too long (108 bytes' $TMPDIR/toolongns/out \
      && grep -qF "MICROVM_NAMESPACE=$NS" $TMPDIR/toolongns/out \
-     && [ -z "$(find $TMPDIR/toolongns -name '*.args')" ] && [ -z "$(ls -A $RT/$NS/vms 2>/dev/null)" ]; then
+     && [ -z "$(find $TMPDIR/toolongns -name '*.args')" ] && [ -z "$(ls -A $RT/microvm-$NS/vms 2>/dev/null)" ]; then
     ok "...and one character longer is refused, naming the namespace, before any daemon starts, leaving nothing"
   else bad "too-long namespace: rc $(cat $TMPDIR/toolongns/rc)"; cat $TMPDIR/toolongns/out >&2; fi
+  # The default namespace's own names fit the pattern, but a launch under
+  # them would be half in the default one: refused, before anything starts.
+  for ns in claude_microvm claude-microvm; do
+    launch reserved-$ns XDG_RUNTIME_DIR=$RT WORK_DIR=$TMPDIR/longprojectname MICROVM_NAMESPACE=$ns
+    if [ "$(cat $TMPDIR/reserved-$ns/rc)" != 0 ] && grep -q 'is a name the default namespace uses' $TMPDIR/reserved-$ns/out \
+       && [ -z "$(find $TMPDIR/reserved-$ns -name '*.args')" ]; then
+      ok "MICROVM_NAMESPACE=$ns, a name the default namespace uses, is refused before anything starts"
+    else bad "reserved namespace $ns: rc $(cat $TMPDIR/reserved-$ns/rc)"; cat $TMPDIR/reserved-$ns/out >&2; fi
+  done
+
+  # A namespaced guest may not reach any launch's env file and API keys through
+  # the work share: not those of its own namespace, which is a different
+  # directory from the default's, nor the default's. Is, contains or inside,
+  # each refused before anything starts.
+  GRT=$TMPDIR/guard-rt
+  mkdir -p $GRT/claude-microvm/vms $GRT/microvm-guardns/vms
+  guard_refused () { # name message, then env
+    n=$1 msg=$2; shift 2
+    launch "$n" XDG_RUNTIME_DIR=$GRT MICROVM_NAMESPACE=guardns "$@"
+    if [ "$(cat $TMPDIR/$n/rc)" != 0 ] && grep -qF -- "$msg" $TMPDIR/$n/out && [ -z "$(find $TMPDIR/$n -name '*.args')" ]; then
+      ok "refused before anything starts: $*"
+    else bad "not refused as expected: $* (rc $(cat $TMPDIR/$n/rc))"; cat $TMPDIR/$n/out >&2; fi
+  }
+  guard_refused guard-ns-is "WORK_DIR=$GRT/microvm-guardns contains $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns
+  guard_refused guard-ns-in "is inside $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns/vms
+  guard_refused guard-ns-over "contains $GRT/" WORK_DIR=$GRT
+  guard_refused guard-default-in "is inside $GRT/claude-microvm," WORK_DIR=$GRT/claude-microvm/vms
 
   # --- the launch's name ------------------------------------------------------------
   # Unset, it is WORK_DIR's basename, as the QEMU name always was.
@@ -337,15 +364,28 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
      && grep -qF -- "-name my-proj.v2-claude-vm" $L/qemu.sh && grep -qF "microvm@my-proj.v2-claude-vm" $L/qemu.sh; then
     ok "MICROVM_NAME: instance.json's name and vmId, QEMU's -name and the process title"
   else bad "named launch: rc $(cat $L/rc): $(jq -c '{name, vmId}' $NJ 2>/dev/null)"; cat $L/out >&2; fi
-  [ "$(jq -r .agentHome $NJ)" = "$TMPDIR/data/claude-microvm/my-proj.v2" ] \
-    && ok "...the default agent home, <name> alone, with no hash" || bad "named agent home: $(jq -r .agentHome $NJ)"
+  [ "$(jq -r .agentHome $NJ)" = "$TMPDIR/data/claude-microvm/by-name/my-proj.v2/home" ] \
+    && ok "...the default agent home, by-name/<name>/home, with no hash" || bad "named agent home: $(jq -r .agentHome $NJ)"
   # The name is the agent home's key: another project under the same name gets
   # the same one. Without a name, the default is still per project.
   mkdir -p $TMPDIR/elsewhere
   launch named2 MICROVM_NAME=my-proj.v2 AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data WORK_DIR=$TMPDIR/elsewhere
-  [ "$(jq -r .agentHome $TMPDIR/named2/instance.json)" = "$TMPDIR/data/claude-microvm/my-proj.v2" ] \
+  [ "$(jq -r .agentHome $TMPDIR/named2/instance.json)" = "$TMPDIR/data/claude-microvm/by-name/my-proj.v2/home" ] \
     && ok "...shared by a launch with the same name on another project" \
     || bad "same name, other project: $(jq -r .agentHome $TMPDIR/named2/instance.json)"
+  # The agent home's siblings are -egress, -cri and -store. Names that differ
+  # by such a suffix must not let one launch's home be another's sibling:
+  # review-egress would otherwise be given review's egress logs as its home,
+  # review-cri its container storage disk, review-store its Nix store image.
+  _all=""
+  for n in review review-egress review-cri review-store; do
+    launch sib-$n MICROVM_NAME=$n AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
+    h=$(jq -r .agentHome $TMPDIR/sib-$n/instance.json 2>/dev/null || true)
+    _all="$_all $h $h-egress $h-cri $h-store"
+  done
+  if [ "$(printf '%s\n' $_all | wc -l)" = 16 ] && [ "$(printf '%s\n' $_all | sort -u | wc -l)" = 16 ]; then
+    ok "names that differ by -egress, -cri or -store keep apart: no launch's home is another's sibling"
+  else bad "agent homes and their siblings overlap: $_all"; fi
   launch unnamed AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
   [ "$(jq -r .agentHome $TMPDIR/unnamed/instance.json)" = "$TMPDIR/data/claude-microvm/w-$HASH" ] \
     && ok "without MICROVM_NAME, the default agent home is still <basename>-<hash of the work dir>" \

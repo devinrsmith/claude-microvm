@@ -93,7 +93,7 @@ pkgs.testers.runNixOSTest {
         # 12 characters, so the instance dir's socket paths under the real
         # /run/user/1000 are as long as they get by default.
         project = f"{n}-a-long-project-name"
-        root = f"/run/user/1000/{ns}" if ns else ROOT
+        root = f"/run/user/1000/microvm-{ns}" if ns else ROOT
         machine.succeed(alice(
             f"mkdir -p ~/{project} && cd ~/{project} && "
             + ("FAKE_NO_SCOPE=false " if unscoped else "")
@@ -219,7 +219,7 @@ pkgs.testers.runNixOSTest {
         NS = "custom-namespace"
         inst, d, qemu = launch(7, ns=NS)
         scope, slice, lid = inst["units"]["scope"], inst["slice"], inst["id"]
-        assert d == f"/run/user/1000/{NS}/vms/{lid}", d
+        assert d == f"/run/user/1000/microvm-{NS}/vms/{lid}", d
         assert inst["namespace"] == NS, inst
         assert scope == f"{NS}-{lid}.scope", f"scope is {scope!r}"
         assert slice == f"{NS}-{lid}.slice", f"slice is {slice!r}"

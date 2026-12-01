@@ -374,7 +374,7 @@ Two cases call for something other than the default:
 
 ### Home directory persistence
 
-Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/<name>` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
+Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/by-name/<name>/home` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
 
 ```sh
 AGENT_HOME=~/.my-agent-home make claude.run
@@ -418,13 +418,14 @@ nothing to reuse either, so ephemeral homes go with an API key.
 Each launch keeps what is its alone in one directory under the runtime dir:
 
 ```
-$XDG_RUNTIME_DIR/claude-microvm/          one root for every flavor; <ns>/ under MICROVM_NAMESPACE
+$XDG_RUNTIME_DIR/claude-microvm/          one root for every flavor; microvm-<ns>/ under MICROVM_NAMESPACE
   vms/<id>/                               this launch; owner-only; <id> is 12 hex digits
     guest/                                exported read-only at /run/microvm
       env  ca-certs/  nix-db.sqlite  context/
     instance.json                         what this launch is (see below)
     lock                                  held while the launch runs
     qmp.sock                              QEMU's QMP control socket
+    winsize.in  winsize.out               the terminal size, sent to the guest (launched on a terminal)
     work.sock  agent-home.sock  guest.sock    the three virtiofsd sockets
     egress.port  egress.json              EGRESS_POLICY=shadow|enforce
 ```
@@ -691,21 +692,25 @@ custom.slice                                  made by systemd from the dash
     custom-namespace-<id>.slice               one launch
       custom-namespace-<id>.scope             the launcher and QEMU
       custom-namespace-<id>-work.service      …and the rest, as above
-$XDG_RUNTIME_DIR/custom-namespace/vms/<id>/   its instance directory
+$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/   its instance directory
 ```
 
 One value names both, so they cannot disagree about which launches belong
 together. A dash in a slice name is a level of nesting, which is how
 `custom-namespace` lands inside `custom.slice` beside whatever else that tool
 runs there; a namespace is therefore lowercase words — letters, digits and
-underscores — joined by single dashes, starting with a letter. The launcher
-refuses anything else before starting anything. A namespace has no length
-limit of its own, but it replaces `claude-microvm` in every socket path, and a
-socket path must fit in 107 bytes: under `/run/user/<4-digit uid>`, that
-allows up to 59 characters, and the launcher refuses a longer one, again
+underscores — joined by single dashes, starting with a letter, and not
+`claude_microvm` or `claude-microvm`, the default namespace's own names. The
+launcher refuses anything else before starting anything. A namespace has no length
+limit of its own, but with its `microvm-` prefix it replaces `claude-microvm`
+in every socket path, and a socket path must fit in 107 bytes: under
+`/run/user/<4-digit uid>`, that allows up to 51 characters, and the launcher refuses a longer one, again
 before any daemon starts.
-Unset, the names are the default ones above (`claude_microvm` for units,
-`claude-microvm` for the directory).
+The directory is `microvm-<ns>`, not the bare namespace: `$XDG_RUNTIME_DIR` is
+shared with other programs' own directories (`systemd`, `pulse`, `gnupg`,
+`doc`), and a namespace must not be able to name one of them. Unset, the names
+are the default ones above (`claude_microvm` for units, `claude-microvm` for
+the directory).
 
 The namespace is recorded in `instance.json` (`null` for the default).
 `microvm-list` and `microvm-stop` read the same variable, and look only in its
@@ -735,11 +740,12 @@ A name is letters, digits, `_`, `.` and `-`, starting with a letter or digit;
 the launcher refuses anything else before starting anything, rather than
 quietly changing it. A given name is used whole, at any length — only the
 default from the directory is cut to 12 characters — though with `AGENT_HOME`
-unset it is also a directory name, so it must fit the filesystem's 255-byte
-limit on one.
+unset it is also a directory name (`by-name/<name>/`, below), so it must fit
+the filesystem's 255-byte limit on one. That is the whole limit: what else is
+kept for the name goes inside that directory, not beside it.
 
 A given name is also the agent home's identity. With `AGENT_HOME` unset, the
-default is `<agent>-microvm/<name>` — not the per-project
+default is `<agent>-microvm/by-name/<name>/home` — not the per-project
 `<basename>-<hash>` — so the name decides whose state a launch sees:
 
 - **Reuse a name to share state.** Two checkouts or worktrees of one project
@@ -750,7 +756,8 @@ default is `<agent>-microvm/<name>` — not the per-project
   (for Claude Code, `~/.claude/projects/-work/`). `AGENT_HOME` sets a home
   outright, whatever the name.
 - **Don't run two VMs with one name at once if they use containers.** The
-  container storage disk (`<agent home>-cri/`) belongs to the agent home, and
+  container storage disk (`<agent home>-cri/`, so `by-name/<name>/home-cri/`)
+  belongs to the agent home, and
   two running VMs would both write to it — as two concurrent launches of one
   project without a name already would.
 
@@ -964,6 +971,20 @@ it back, and `exit` (twice — bash warns about the stopped job first) powers th
 VM off. Only the console's own login shell runs the agent; a `bash -i` or
 `bash -l` started inside the VM, by you or by the agent, is an ordinary shell
 that starts no second agent and powers nothing off when it ends.
+
+### Terminal size
+
+The VM's console follows the size of the terminal you launched it from: resize
+the window and the agent redraws for the new width. QEMU's console device tells
+the guest no size of its own, so the launcher sends each new one over a second,
+one-way channel (a virtio-serial port, `org.agentvm.winsize`), and a service in
+the guest applies it to the console. Nothing comes back from the guest on it.
+A launch whose stdin or stdout is not a terminal has no size to send and adds
+no port.
+
+Copying a long line off the screen can still break it into several: the agent
+draws its own output row by row, and a terminal can only join back lines it
+wrapped itself.
 
 ### Nix dev shell support
 
@@ -1267,7 +1288,7 @@ Rebuild with `make claude`.
 | vCPUs    | 4       |
 | Network  | User-mode (SLiRP) |
 | Work dir | Host directory via virtiofs (read-write) |
-| Home dir | `~/.local/share/<agent>-microvm/<basename>-<hash>`, or `<name>` under `MICROVM_NAME` (shared across instances) or custom via `AGENT_HOME` |
+| Home dir | `~/.local/share/<agent>-microvm/<basename>-<hash>`, or `by-name/<name>/home` under `MICROVM_NAME` (shared across instances) or custom via `AGENT_HOME` |
 | Root fs  | RAM-backed tmpfs (50% of `VM_MEM`) |
 | Nix store | Host store read-only over 9p, plus a 10 GiB sparse disk for what the VM writes — see [Writable Nix store disk](#writable-nix-store-disk) |
 
@@ -1276,10 +1297,10 @@ Rebuild with `make claude`.
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORK_DIR` | Host directory to mount at `/work` | Current directory |
-| `AGENT_HOME` | Host directory for agent state (mounted at `/home/agent`) | `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/<name>` under `MICROVM_NAME` |
+| `AGENT_HOME` | Host directory for agent state (mounted at `/home/agent`) | `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/by-name/<name>/home` under `MICROVM_NAME` |
 | `AGENT_HOME_MODE` | `persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence) | `persistent` |
-| `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, `microvm-list`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/<name>`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
-| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
+| `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, `microvm-list`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
+| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
 | `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only — see [Per-launch context](#per-launch-context) | (none) |
 | `MICROVM_START_DIR` | Guest directory the agent starts in, e.g. `/work/tasks/fix-parser`. Absolute, with no `.`, `..` or empty components; one under `/work` must exist in `WORK_DIR` — see [Start directory](#start-directory) | `/work` |
 | `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — |

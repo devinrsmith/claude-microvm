@@ -3,7 +3,7 @@
 #   microvm-list [--json]
 #
 # One line per instance dir under $XDG_RUNTIME_DIR/claude-microvm/vms/, or
-# under <ns>/vms/ with MICROVM_NAMESPACE=<ns> (see
+# under microvm-<ns>/vms/ with MICROVM_NAMESPACE=<ns> (see
 # microvm-instances.sh): its ID, whether it is still running or left over
 # ("stale": its lock is free, so its launcher has gone without cleaning up),
 # the flavor, its name (MICROVM_NAME, or its project's basename; "-" for a

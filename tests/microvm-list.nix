@@ -78,29 +78,29 @@ pkgs.runCommand "microvm-list" { nativeBuildInputs = with pkgs; [ jq util-linux 
 
   # --- namespaces --------------------------------------------------------------
   # A launch with MICROVM_NAMESPACE=custom-namespace lives under
-  # custom-namespace/vms/, and is listed with the same variable, and nowhere
+  # microvm-custom-namespace/vms/, and is listed with the same variable, and nowhere
   # else. There is no flag.
-  DEFAULT_VMS=$VMS; VMS=$XDG_RUNTIME_DIR/custom-namespace/vms
+  DEFAULT_VMS=$VMS; VMS=$XDG_RUNTIME_DIR/microvm-custom-namespace/vms
   fake ffffffffffff claude 2026-10-22T11:00:00Z /srv/namespaced
   VMS=$DEFAULT_VMS
   MICROVM_NAMESPACE=custom-namespace run
   if [ $rc = 0 ] && [ "$(tail -n +2 <<< "$msg" | awk '{ print $1 }')" = ffffffffffff ]; then
-    ok "MICROVM_NAMESPACE: the launches under <ns>/vms/, and only those"
+    ok "MICROVM_NAMESPACE: the launches under microvm-<ns>/vms/, and only those"
   else bad "MICROVM_NAMESPACE: rc $rc: $msg"; fi
   MICROVM_NAMESPACE=custom-namespace run --json
   [ $rc = 0 ] && [ "$(jq -r '[.[].id] | join(" ")' <<< "$msg")" = ffffffffffff ] \
-    && [ "$(jq -r '.[0].dir' <<< "$msg")" = "$XDG_RUNTIME_DIR/custom-namespace/vms/ffffffffffff" ] \
+    && [ "$(jq -r '.[0].dir' <<< "$msg")" = "$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/ffffffffffff" ] \
     && ok "...and --json the same" || bad "MICROVM_NAMESPACE --json: rc $rc: $msg"
   run
   ! grep -q ffffffffffff <<< "$msg" && ok "the default namespace does not list a namespaced launch" \
     || bad "default listed the namespaced launch: $msg"
   refused=0
-  for ns in Custom a--b -a a- 1a "a b"; do
+  for ns in Custom a--b -a a- 1a "a b" claude_microvm claude-microvm; do
     MICROVM_NAMESPACE="$ns" run
     if [ $rc = 2 ] && grep -q 'is not a namespace' $TMPDIR/err; then refused=$((refused + 1))
     else bad "namespace '$ns' accepted: rc $rc"; fi
   done
-  [ $refused = 6 ] && ok "a MICROVM_NAMESPACE that breaks the rule is a usage error"
+  [ $refused = 8 ] && ok "a MICROVM_NAMESPACE that breaks the rule is a usage error"
   # No length limit of its own: only the launcher's socket paths bound it.
   MICROVM_NAMESPACE=$(printf 'a%.0s' $(seq 1 80)) run
   [ $rc = 0 ] && grep -q 'no launches' $TMPDIR/err && ok "a long MICROVM_NAMESPACE is not refused for its length" \
