@@ -3,7 +3,7 @@
 # where launches live, and how to tell one that is still running.
 #
 # Each launch's instance dir is $XDG_RUNTIME_DIR/claude-microvm/vms/<id>, or
-# $XDG_RUNTIME_DIR/<ns>/vms/<id> for a launch with MICROVM_NAMESPACE=<ns> (see
+# $XDG_RUNTIME_DIR/microvm-<ns>/vms/<id> for a launch with MICROVM_NAMESPACE=<ns> (see
 # "Namespace" and "Instance dir" in flake.nix). Its instance.json says what the
 # launch is; its lock, held by the launcher and QEMU until both have gone, says
 # whether it is still running — a dir whose lock is free is one a killed
@@ -21,7 +21,7 @@ use_namespace() {
   if [ -z "$ns" ]; then
     root=claude-microvm
   elif [[ "$ns" =~ $ns_pattern ]]; then
-    root="$ns"
+    root="microvm-$ns"
   else
     echo "$(basename "$0"): MICROVM_NAMESPACE=$ns is not a namespace: lowercase words (a-z, 0-9, _) joined by single dashes, starting with a letter" >&2
     exit 2

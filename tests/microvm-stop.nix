@@ -173,20 +173,20 @@ pkgs.runCommand "microvm-stop" { nativeBuildInputs = with pkgs; [ jq procps soca
 
   # --- namespaces ---------------------------------------------------------------
   # A launch with MICROVM_NAMESPACE=custom-namespace lives under
-  # custom-namespace/vms/: an ID is looked up there with the same variable,
+  # microvm-custom-namespace/vms/: an ID is looked up there with the same variable,
   # and only there. No flag.
-  DEFAULT_VMS=$VMS; VMS=$XDG_RUNTIME_DIR/custom-namespace/vms
+  DEFAULT_VMS=$VMS; VMS=$XDG_RUNTIME_DIR/microvm-custom-namespace/vms
   fake 888888888888
   VMS=$DEFAULT_VMS
   run 888888888888
   [ $rc = 1 ] && grep -q 'no launch 888888888888' <<< "$msg" && [ ! -e $TMPDIR/888888888888.qmp ] \
     && ok "a namespaced launch is not found in the default namespace" || bad "found outside its namespace: rc $rc: $msg"
   MICROVM_NAMESPACE=custom-namespace run 888888888888
-  if [ $rc = 0 ] && grep -q '888888888888 stopped' <<< "$msg" && [ ! -e $XDG_RUNTIME_DIR/custom-namespace/vms/888888888888 ]; then
+  if [ $rc = 0 ] && grep -q '888888888888 stopped' <<< "$msg" && [ ! -e $XDG_RUNTIME_DIR/microvm-custom-namespace/vms/888888888888 ]; then
     ok "MICROVM_NAMESPACE: stops the launch by ID in its namespace"
   else bad "MICROVM_NAMESPACE: rc $rc: $msg"; fi
   rm -f $TMPDIR/888888888888.off
-  VMS=$XDG_RUNTIME_DIR/custom-namespace/vms; fake 888888888888; VMS=$DEFAULT_VMS
+  VMS=$XDG_RUNTIME_DIR/microvm-custom-namespace/vms; fake 888888888888; VMS=$DEFAULT_VMS
   MICROVM_NAMESPACE=custom-namespace run
   [ $rc = 0 ] && grep -q '888888888888 stopped' <<< "$msg" \
     && ok "...and with no argument: the only running launch in that namespace" \

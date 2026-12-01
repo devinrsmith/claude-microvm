@@ -230,7 +230,11 @@
         # everyone else's: with MICROVM_NAMESPACE=custom-namespace the units
         # are custom-namespace-<id>.*, in custom-namespace.slice — nested, by
         # the dash, in custom.slice — and the instance dir is
-        # $XDG_RUNTIME_DIR/custom-namespace/vms/<id>/. microvm-stop reads
+        # $XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/. The directory
+        # carries a microvm- prefix because $XDG_RUNTIME_DIR is shared with
+        # other programs' own (systemd, pulse, gnupg, doc), and a bare
+        # namespace could name one of theirs, which this launcher then chmods.
+        # microvm-stop reads
         # the same variable, and only the variable: it is
         # for tools that run launches of their own, not an everyday option.
         # Unset, the names are the ones that predate it: claude_microvm for
@@ -245,7 +249,7 @@
             exit 1
           fi
           UNIT_NS="$NAMESPACE"
-          RUNTIME_NS="$NAMESPACE"
+          RUNTIME_NS="microvm-$NAMESPACE"
         else
           UNIT_NS="claude_microvm"
           RUNTIME_NS="claude-microvm"
@@ -631,7 +635,7 @@
         # Everything this launch keeps for itself lives under one directory,
         # and every path below is derived from it:
         #
-        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor (<ns>/ under a namespace)
+        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor (microvm-<ns>/ under a namespace)
         #     vms/<id>/                          this launch; 0700, sticky
         #       guest/                           its own --readonly virtiofsd → /run/microvm
         #         env  ca-certs/  nix-db.sqlite
@@ -682,10 +686,10 @@
         # sun_path is 108 bytes, NUL included. The longest default is
         # /run/user/<uid>/claude-microvm/vms/<id>/agent-home.sock, 62 bytes for
         # a 4-digit uid, leaving room for longer uids and runtime dirs;
-        # tests/instance-share.nix checks a 7-digit uid's. A namespace takes
-        # the place of claude-microvm/ and has no length limit of its own, so
-        # this is also what bounds it: 59 characters under /run/user/<4-digit
-        # uid>. A runtime dir or namespace long enough to break it
+        # tests/instance-share.nix checks a 7-digit uid's. A namespace, with its
+        # microvm- prefix, takes the place of claude-microvm/ and has no length
+        # limit of its own, so this is also what bounds it: 51 characters under
+        # /run/user/<4-digit uid>. A runtime dir or namespace long enough to break it
         # would otherwise surface as QEMU or virtiofsd failing to bind, after
         # the daemons before it had started.
         for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "''${_SHARE_SOCK[@]}"; do

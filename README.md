@@ -418,7 +418,7 @@ nothing to reuse either, so ephemeral homes go with an API key.
 Each launch keeps what is its alone in one directory under the runtime dir:
 
 ```
-$XDG_RUNTIME_DIR/claude-microvm/          one root for every flavor; <ns>/ under MICROVM_NAMESPACE
+$XDG_RUNTIME_DIR/claude-microvm/          one root for every flavor; microvm-<ns>/ under MICROVM_NAMESPACE
   vms/<id>/                               this launch; owner-only; <id> is 12 hex digits
     guest/                                exported read-only at /run/microvm
       env  ca-certs/  nix-db.sqlite
@@ -671,7 +671,7 @@ custom.slice                                  made by systemd from the dash
     custom-namespace-<id>.slice               one launch
       custom-namespace-<id>.scope             the launcher and QEMU
       custom-namespace-<id>-work.service      …and the rest, as above
-$XDG_RUNTIME_DIR/custom-namespace/vms/<id>/   its instance directory
+$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/   its instance directory
 ```
 
 One value names both, so they cannot disagree about which launches belong
@@ -680,12 +680,15 @@ together. A dash in a slice name is a level of nesting, which is how
 runs there; a namespace is therefore lowercase words — letters, digits and
 underscores — joined by single dashes, starting with a letter. The launcher
 refuses anything else before starting anything. A namespace has no length
-limit of its own, but it replaces `claude-microvm` in every socket path, and a
-socket path must fit in 107 bytes: under `/run/user/<4-digit uid>`, that
-allows up to 59 characters, and the launcher refuses a longer one, again
+limit of its own, but with its `microvm-` prefix it replaces `claude-microvm`
+in every socket path, and a socket path must fit in 107 bytes: under
+`/run/user/<4-digit uid>`, that allows up to 51 characters, and the launcher refuses a longer one, again
 before any daemon starts.
-Unset, the names are the default ones above (`claude_microvm` for units,
-`claude-microvm` for the directory).
+The directory is `microvm-<ns>`, not the bare namespace: `$XDG_RUNTIME_DIR` is
+shared with other programs' own directories (`systemd`, `pulse`, `gnupg`,
+`doc`), and a namespace must not be able to name one of them. Unset, the names
+are the default ones above (`claude_microvm` for units, `claude-microvm` for
+the directory).
 
 The namespace is recorded in `instance.json` (`null` for the default).
 `microvm-stop` reads the same variable, and looks only in its
@@ -1177,7 +1180,7 @@ Rebuild with `make claude`.
 | `AGENT_HOME_MODE` | `persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence) | `persistent` |
 | `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — |
 | `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/<name>`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
-| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
+| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
 | `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` |
 | `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) |
 | `VM_MEM` | VM memory in MB | `8192` |
