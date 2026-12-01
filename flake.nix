@@ -471,8 +471,12 @@
         # for lying inside the work share: a project beside ~/.my-agent-home
         # is inside that parent ($HOME) and is no overlap.
         _DATA_DIR="$(realpath -m "''${XDG_DATA_HOME:-$HOME/.local/share}/${dataDirName}")"
-        # Every launch's instance dir, its guest/env with API keys among them.
-        _RUNTIME_ROOT="$(realpath -m "$RUNTIME/claude-microvm")"
+        # Every launch's instance dir, its guest/env with API keys among them:
+        # the default root, and this launch's namespace's, which a namespaced
+        # guest has as little business in. Both, since a namespaced guest has
+        # none in the default launches' keys either.
+        _RUNTIME_ROOTS=("$(realpath -m "$RUNTIME/claude-microvm")")
+        if [ -n "$NAMESPACE" ]; then _RUNTIME_ROOTS+=("$(realpath -m "$RUNTIME/$RUNTIME_NS")"); fi
         _STATE_IN=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then _STATE_IN+=("$(dirname "$(realpath -m "$AGENT_HOME")")"); fi
         # "" for WORK=/, so that "$_W"/* matches every absolute path.
@@ -492,8 +496,10 @@
         # The runtime root holds every running launch's env file, API keys and
         # all: a work share overlapping it would hand them to this guest. Not
         # one layout anyone relied on, so refused whatever the mode.
-        case "$_RUNTIME_ROOT/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
-        case "$_W/" in "$_RUNTIME_ROOT"/*) echo "error: WORK_DIR=$WORK is inside $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+        for _r in "''${_RUNTIME_ROOTS[@]}"; do
+          case "$_r/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+          case "$_W/" in "$_r"/*) echo "error: WORK_DIR=$WORK is inside $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+        done
         # --- Extra shares (claude-vm.shares) ---
         # The guest declares them, so QEMU expects each one's socket: each must
         # be given its host directory, SHARE_<NAME>, or the VM could not start.
@@ -507,7 +513,7 @@
         _SHARE_HOST=()
         # What a share may not lie inside: the data dir and the runtime root,
         # and an explicit AGENT_HOME with the siblings beside it.
-        _STATE_INSIDE=("$_DATA_DIR" "$_RUNTIME_ROOT")
+        _STATE_INSIDE=("$_DATA_DIR" "''${_RUNTIME_ROOTS[@]}")
         if [ -n "''${AGENT_HOME:-}" ]; then
           _a="$(realpath -m "$AGENT_HOME")"
           _STATE_INSIDE+=("$_a" "$_a-egress" "$_a-cri" "$_a-store")
@@ -524,7 +530,7 @@
             exit 1
           fi
           _h="$(realpath "$_h")"
-          for _s in "''${_STATE_IN[@]}" "$_RUNTIME_ROOT"; do
+          for _s in "''${_STATE_IN[@]}" "''${_RUNTIME_ROOTS[@]}"; do
             case "$_s/" in "''${_h%/}"/*) echo "error: $_v=$_h contains $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
           for _s in "''${_STATE_INSIDE[@]}"; do

@@ -304,6 +304,24 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
     else bad "reserved namespace $ns: rc $(cat $TMPDIR/reserved-$ns/rc)"; cat $TMPDIR/reserved-$ns/out >&2; fi
   done
 
+  # A namespaced guest may not reach any launch's env file and API keys through
+  # the work share: not those of its own namespace, which is a different
+  # directory from the default's, nor the default's. Is, contains or inside,
+  # each refused before anything starts.
+  GRT=$TMPDIR/guard-rt
+  mkdir -p $GRT/claude-microvm/vms $GRT/microvm-guardns/vms
+  guard_refused () { # name message, then env
+    n=$1 msg=$2; shift 2
+    launch "$n" XDG_RUNTIME_DIR=$GRT MICROVM_NAMESPACE=guardns "$@"
+    if [ "$(cat $TMPDIR/$n/rc)" != 0 ] && grep -qF -- "$msg" $TMPDIR/$n/out && [ -z "$(find $TMPDIR/$n -name '*.args')" ]; then
+      ok "refused before anything starts: $*"
+    else bad "not refused as expected: $* (rc $(cat $TMPDIR/$n/rc))"; cat $TMPDIR/$n/out >&2; fi
+  }
+  guard_refused guard-ns-is "WORK_DIR=$GRT/microvm-guardns contains $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns
+  guard_refused guard-ns-in "is inside $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns/vms
+  guard_refused guard-ns-over "contains $GRT/" WORK_DIR=$GRT
+  guard_refused guard-default-in "is inside $GRT/claude-microvm," WORK_DIR=$GRT/claude-microvm/vms
+
   # --- the launch's name ------------------------------------------------------------
   # Unset, it is WORK_DIR's basename, as the QEMU name always was.
   [ "$(jq -r .name $TMPDIR/one/instance.json)" = w ] && [ "$(jq -r .vmId $TMPDIR/one/instance.json)" = w-claude-vm ] \
