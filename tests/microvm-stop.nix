@@ -194,6 +194,11 @@ pkgs.runCommand "microvm-stop" { nativeBuildInputs = with pkgs; [ jq procps soca
   MICROVM_NAMESPACE=a--b run 888888888888
   [ $rc = 2 ] && grep -q 'is not a namespace' <<< "$msg" && ok "a MICROVM_NAMESPACE that breaks the rule is a usage error" \
     || bad "bad namespace: rc $rc: $msg"
+  for ns in claude_microvm claude-microvm; do
+    MICROVM_NAMESPACE=$ns run 888888888888
+    [ $rc = 2 ] && grep -q 'is not a namespace' <<< "$msg" && ok "the default namespace's own name ($ns) is refused as a namespace" \
+      || bad "MICROVM_NAMESPACE=$ns: rc $rc: $msg"
+  done
   run --namespace custom-namespace 888888888888
   [ $rc = 2 ] && ok "there is no --namespace flag" || bad "--namespace accepted: rc $rc: $msg"
 

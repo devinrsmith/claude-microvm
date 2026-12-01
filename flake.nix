@@ -85,6 +85,10 @@
       # bounds it is the launcher's check on the socket paths under it. The
       # launcher and the tools check against this one pattern.
       namespacePattern = "^[a-z][a-z0-9_]*(-[a-z0-9_]+)*$";
+      # ...and the names the default namespace uses, which fit the pattern but
+      # would put a launch half in the default one: claude_microvm for units,
+      # claude-microvm for the directory. A namespace is always apart from it.
+      namespaceReserved = "claude_microvm claude-microvm";
 
       # Tools for launches from outside the VM, flavor-independent since every
       # launch's instance dir is under the same root (per namespace); each is
@@ -95,6 +99,7 @@
         runtimeInputs = with pkgs; [ coreutils gnugrep jq procps socat util-linux ];
         text = ''
           ns_pattern=${lib.escapeShellArg namespacePattern}
+          ns_reserved=${lib.escapeShellArg namespaceReserved}
         '' + builtins.readFile ./scripts/microvm-instances.sh
           + builtins.readFile ./scripts/${name}.sh;
       };
@@ -248,6 +253,12 @@
             echo "       joined by single dashes, starting with a letter" >&2
             exit 1
           fi
+          case " ${namespaceReserved} " in
+            *" $NAMESPACE "*)
+              echo "error: MICROVM_NAMESPACE=$NAMESPACE is a name the default namespace uses; a namespace is" >&2
+              echo "       always apart from it, so choose another" >&2
+              exit 1 ;;
+          esac
           UNIT_NS="$NAMESPACE"
           RUNTIME_NS="microvm-$NAMESPACE"
         else

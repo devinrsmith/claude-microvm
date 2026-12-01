@@ -678,8 +678,9 @@ One value names both, so they cannot disagree about which launches belong
 together. A dash in a slice name is a level of nesting, which is how
 `custom-namespace` lands inside `custom.slice` beside whatever else that tool
 runs there; a namespace is therefore lowercase words — letters, digits and
-underscores — joined by single dashes, starting with a letter. The launcher
-refuses anything else before starting anything. A namespace has no length
+underscores — joined by single dashes, starting with a letter, and not
+`claude_microvm` or `claude-microvm`, the default namespace's own names. The
+launcher refuses anything else before starting anything. A namespace has no length
 limit of its own, but with its `microvm-` prefix it replaces `claude-microvm`
 in every socket path, and a socket path must fit in 107 bytes: under
 `/run/user/<4-digit uid>`, that allows up to 51 characters, and the launcher refuses a longer one, again

@@ -294,6 +294,15 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
      && [ -z "$(find $TMPDIR/toolongns -name '*.args')" ] && [ -z "$(ls -A $RT/microvm-$NS/vms 2>/dev/null)" ]; then
     ok "...and one character longer is refused, naming the namespace, before any daemon starts, leaving nothing"
   else bad "too-long namespace: rc $(cat $TMPDIR/toolongns/rc)"; cat $TMPDIR/toolongns/out >&2; fi
+  # The default namespace's own names fit the pattern, but a launch under
+  # them would be half in the default one: refused, before anything starts.
+  for ns in claude_microvm claude-microvm; do
+    launch reserved-$ns XDG_RUNTIME_DIR=$RT WORK_DIR=$TMPDIR/longprojectname MICROVM_NAMESPACE=$ns
+    if [ "$(cat $TMPDIR/reserved-$ns/rc)" != 0 ] && grep -q 'is a name the default namespace uses' $TMPDIR/reserved-$ns/out \
+       && [ -z "$(find $TMPDIR/reserved-$ns -name '*.args')" ]; then
+      ok "MICROVM_NAMESPACE=$ns, a name the default namespace uses, is refused before anything starts"
+    else bad "reserved namespace $ns: rc $(cat $TMPDIR/reserved-$ns/rc)"; cat $TMPDIR/reserved-$ns/out >&2; fi
+  done
 
   # --- the launch's name ------------------------------------------------------------
   # Unset, it is WORK_DIR's basename, as the QEMU name always was.
