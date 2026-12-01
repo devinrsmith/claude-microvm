@@ -2015,6 +2015,11 @@ EOF
             exec {_INSTANCE_LOCK_FD}>&-
             if [ -n "''${_EPHEMERAL_LOCK_FD:-}" ]; then exec {_EPHEMERAL_LOCK_FD}<&-; fi
             _started=$SECONDS
+            # Ended by the launcher once QEMU has gone, and the nap with it,
+            # which would otherwise hold what the launcher's caller holds open
+            # (a lock, say) for up to a second after the launcher had returned.
+            _nap=""
+            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }; exit 0' TERM
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
               if ${pkgs.util-linux}/bin/flock -n "$INSTANCE_DIR/lock" true 2>/dev/null; then exit 0; fi
@@ -2027,7 +2032,10 @@ EOF
                 fi
                 exit 0
               fi
-              sleep 1
+              sleep 1 &
+              _nap=$!
+              wait "$_nap" || true
+              _nap=""
             done
           ) </dev/null &
           _TIMEOUT_PID=$!
@@ -2080,6 +2088,12 @@ EOF
               printf '%s\n' "$size" >&"$_WINSIZE_FD" 2>/dev/null || true
             }
             trap _send_size WINCH
+            # Ended by the launcher once QEMU has gone, and the nap with it:
+            # it inherited whatever the launcher's caller holds open (a lock,
+            # say), which it would keep for up to a second after the launcher
+            # had returned.
+            _nap=""
+            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }; exit 0' TERM
             _send_size
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
@@ -2087,7 +2101,9 @@ EOF
               # A wait, not a plain sleep, so a SIGWINCH is handled at once;
               # the sleep keeps neither the pipe nor the terminal open.
               sleep 1 {_WINSIZE_FD}>&- {_TTY_FD}<&- &
-              wait $! || true
+              _nap=$!
+              wait "$_nap" || true
+              _nap=""
             done
           ) </dev/null &
           _WINSIZE_PID=$!
@@ -2106,9 +2122,16 @@ EOF
         exec {_QEMU_LOCK_FD}>&-
         _QEMU_LOCK_FD=""
         _term_reset
-        if [ -n "$_WINSIZE_PID" ]; then kill "$_WINSIZE_PID" 2>/dev/null || true; fi
+        # Gone, not just signalled, before the launcher goes on: they hold
+        # what the launcher's caller does, so a caller that checks its lock
+        # the moment the launcher returns must not find them still there.
+        if [ -n "$_WINSIZE_PID" ]; then
+          kill "$_WINSIZE_PID" 2>/dev/null || true
+          wait "$_WINSIZE_PID" 2>/dev/null || true
+        fi
         if [ -n "$_TIMEOUT_PID" ]; then
           kill "$_TIMEOUT_PID" 2>/dev/null || true
+          wait "$_TIMEOUT_PID" 2>/dev/null || true
           # 124, as timeout(1) exits, so a caller can tell a run cut short
           # from one that ended on its own.
           if [ -e "$INSTANCE_DIR/timed-out" ]; then
