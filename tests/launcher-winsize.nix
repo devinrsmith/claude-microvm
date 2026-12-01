@@ -35,7 +35,7 @@ pkgs.runCommand "launcher-winsize" { nativeBuildInputs = [ pkgs.socat pkgs.sqlit
   export LOG=$TMPDIR/tty; mkdir -p $LOG $TMPDIR/cwd
   # script's own stdin stays open (the sleep) for as long as the launch may take.
   ( sleep 60 ) | SHELL=${pkgs.bash}/bin/bash timeout 60 script -qfec \
-      "stty rows 30 cols 90; tty > $LOG/tty; cd $TMPDIR/cwd && exec env HOLD=$TMPDIR/release ${harness.launcher}/bin/microvm-run" \
+      "stty rows 30 cols 90; tty > $LOG/tty; exec 9>$TMPDIR/callerlock; flock -n 9; cd $TMPDIR/cwd; env HOLD=$TMPDIR/release ${harness.launcher}/bin/microvm-run; rc=\$?; exec 9>&-; if flock -n $TMPDIR/callerlock true; then echo free > $LOG/callerlock; else echo held > $LOG/callerlock; fi; exit \$rc" \
       $LOG/typescript >/dev/null 2>&1 &
   spid=$!
   waitfor '[ -e $LOG/started ]' || { bad "the stub QEMU never started"; cat $LOG/typescript >&2; exit 1; }
@@ -78,6 +78,15 @@ pkgs.runCommand "launcher-winsize" { nativeBuildInputs = [ pkgs.socat pkgs.sqlit
 
   touch $TMPDIR/release
   wait $spid || true
+  # The launcher's caller may hold descriptors of its own (a lock it took
+  # before the launcher started and checks once the launcher returns): the
+  # watcher and the sleep it naps on inherit them, so neither may outlive the
+  # launcher, or the caller finds its lock still held after the launcher has
+  # returned. Checked on the terminal itself, as the caller
+  # does: ending the terminal's session would hang up whatever was left.
+  [ "$(cat $LOG/callerlock 2>/dev/null)" = free ] \
+    && ok "when the launcher returns, nothing it started holds its caller's descriptors" \
+    || bad "the lock its caller held is still held when the launcher has returned ($(cat $LOG/callerlock 2>&1))"
   # cat ends when the last writer has closed the pipe: the watcher, and any
   # sleep it started.
   if waitfor '! kill -0 $cpid 2>/dev/null'; then ok "when the VM has gone, nothing holds the pipe"

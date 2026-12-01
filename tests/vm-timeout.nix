@@ -16,7 +16,7 @@
 let
   harness = import ./lib/stubbed-launcher.nix { inherit pkgs runner; };
 in
-pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs.jq ]; } ''
+pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs.jq pkgs.util-linux ]; } ''
   fail=0
   ok ()  { echo "ok: $1"; }
   bad () { echo "FAIL: $1" >&2; fail=1; }
@@ -58,6 +58,19 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
   if [ "$(cat $L/rc)" = 0 ] && [ ! -s $L/qmp ] && [ $(( SECONDS - t0 )) -lt 15 ]; then
     ok "a VM that ends before the limit exits 0, promptly, with nothing sent over QMP"
   else bad "early end: rc $(cat $L/rc), $(( SECONDS - t0 ))s, qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
+  wait
+
+  # The watcher naps on a sleep of its own, and both inherit what the
+  # launcher's caller holds open (a lock it took before the launch, say): once
+  # the launcher has returned, neither may still hold it.
+  ( sleep 2; touch $TMPDIR/release2 ) &
+  exec 8>$TMPDIR/callerlock
+  flock -n 8
+  launch early2 VM_TIMEOUT=1m HOLD=$TMPDIR/release2
+  exec 8>&-
+  if [ "$(cat $TMPDIR/early2/rc)" = 0 ] && flock -n $TMPDIR/callerlock true; then
+    ok "when the launcher returns, the watcher no longer holds its caller's descriptors"
+  else bad "the lock its caller held is still held when the launcher has returned (rc $(cat $TMPDIR/early2/rc))"; fi
   wait
 
   launch none HOLD=$TMPDIR/release
