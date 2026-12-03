@@ -304,12 +304,13 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
     else bad "reserved namespace $ns: rc $(cat $TMPDIR/reserved-$ns/rc)"; cat $TMPDIR/reserved-$ns/out >&2; fi
   done
 
-  # A namespaced guest may not reach any launch's env file and API keys through
-  # the work share: not those of its own namespace, which is a different
-  # directory from the default's, nor the default's. Is, contains or inside,
-  # each refused before anything starts.
+  # No guest may reach any launch's env file and API keys through the work
+  # share, whichever namespace the guest is in: not its own namespace's root,
+  # nor the default's, nor another namespace's, one that has not launched yet
+  # included. Is, contains or inside, each refused before anything starts; a
+  # directory beside the roots is not a root.
   GRT=$TMPDIR/guard-rt
-  mkdir -p $GRT/claude-microvm/vms $GRT/microvm-guardns/vms
+  mkdir -p $GRT/claude-microvm/vms $GRT/microvm-guardns/vms $GRT/microvm-other/vms $GRT/microvm-future $GRT/unrelated $GRT/microvm
   guard_refused () { # name message, then env
     n=$1 msg=$2; shift 2
     launch "$n" XDG_RUNTIME_DIR=$GRT MICROVM_NAMESPACE=guardns "$@"
@@ -317,10 +318,22 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
       ok "refused before anything starts: $*"
     else bad "not refused as expected: $* (rc $(cat $TMPDIR/$n/rc))"; cat $TMPDIR/$n/out >&2; fi
   }
-  guard_refused guard-ns-is "WORK_DIR=$GRT/microvm-guardns contains $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns
+  guard_refused guard-ns-is "WORK_DIR=$GRT/microvm-guardns is inside $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns
   guard_refused guard-ns-in "is inside $GRT/microvm-guardns," WORK_DIR=$GRT/microvm-guardns/vms
   guard_refused guard-ns-over "contains $GRT/" WORK_DIR=$GRT
   guard_refused guard-default-in "is inside $GRT/claude-microvm," WORK_DIR=$GRT/claude-microvm/vms
+  # Another namespace's root, from a namespaced launch and from the default
+  # namespace (MICROVM_NAMESPACE= is the default), and one nobody has launched in.
+  guard_refused guard-other-ns "is inside $GRT/microvm-other," WORK_DIR=$GRT/microvm-other/vms
+  guard_refused guard-future-ns "is inside $GRT/microvm-future," WORK_DIR=$GRT/microvm-future
+  guard_refused guard-default-to-ns "is inside $GRT/microvm-guardns," MICROVM_NAMESPACE= WORK_DIR=$GRT/microvm-guardns/vms
+  guard_refused guard-default-over "contains $GRT/" MICROVM_NAMESPACE= WORK_DIR=$GRT
+  for d in unrelated microvm; do
+    launch guard-ok-$d XDG_RUNTIME_DIR=$GRT MICROVM_NAMESPACE=guardns WORK_DIR=$GRT/$d
+    if [ "$(cat $TMPDIR/guard-ok-$d/rc)" = 0 ] && [ -e $TMPDIR/guard-ok-$d/started ]; then
+      ok "a WORK_DIR beside the runtime roots ($d) is not refused"
+    else bad "WORK_DIR=$GRT/$d refused: rc $(cat $TMPDIR/guard-ok-$d/rc)"; cat $TMPDIR/guard-ok-$d/out >&2; fi
+  done
 
   # --- the launch's name ------------------------------------------------------------
   # Unset, it is WORK_DIR's basename, as the QEMU name always was.
