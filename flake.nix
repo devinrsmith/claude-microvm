@@ -557,12 +557,32 @@
         # for lying inside the work share: a project beside ~/.my-agent-home
         # is inside that parent ($HOME) and is no overlap.
         _DATA_DIR="$(realpath -m "''${XDG_DATA_HOME:-$HOME/.local/share}/${dataDirName}")"
-        # Every launch's instance dir, its guest/env with API keys among them:
-        # the default root, and this launch's namespace's, which a namespaced
-        # guest has as little business in. Both, since a namespaced guest has
-        # none in the default launches' keys either.
-        _RUNTIME_ROOTS=("$(realpath -m "$RUNTIME/claude-microvm")")
-        if [ -n "$NAMESPACE" ]; then _RUNTIME_ROOTS+=("$(realpath -m "$RUNTIME/$RUNTIME_NS")"); fi
+        # Every launch's instance dir, its guest/env with API keys among them,
+        # is in a runtime root: $RUNTIME/claude-microvm, or $RUNTIME/microvm-<ns>
+        # for a namespace. A guest has no business in any of them, whichever
+        # namespace it is in itself, so they are matched by their names, not
+        # listed: that covers the roots of namespaces that have not launched
+        # yet, and a tool's own microvm-* directory, which costs nothing.
+        #
+        # This is a guard against a mistaken WORK_DIR or share, such as
+        # $XDG_RUNTIME_DIR itself, not a boundary: the files are the user's
+        # own, and whoever can edit this launcher can remove the check. Paths
+        # are compared as resolved (realpath), as for the data dir; a root that
+        # is itself a symlink to somewhere else is not followed.
+        #
+        # Says how a resolved path meets a runtime root — it is inside one, or
+        # contains them — and nothing if it clears them.
+        _RT="$(realpath -m "$RUNTIME")"
+        _runtime_overlap() { # resolved path
+          local p="''${1%/}" rel
+          case "$p/" in
+            "$_RT"/claude-microvm/*|"$_RT"/microvm-*/*)
+              rel="''${p#"$_RT"/}"
+              echo "is inside $_RT/''${rel%%/*}" ;;
+            *)
+              case "$_RT/" in "$p"/*) echo "contains $_RT/claude-microvm" ;; esac ;;
+          esac
+        }
         _STATE_IN=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then _STATE_IN+=("$(dirname "$(realpath -m "$AGENT_HOME")")"); fi
         # "" for WORK=/, so that "$_W"/* matches every absolute path.
@@ -582,10 +602,11 @@
         # The runtime root holds every running launch's env file, API keys and
         # all: a work share overlapping it would hand them to this guest. Not
         # one layout anyone relied on, so refused whatever the mode.
-        for _r in "''${_RUNTIME_ROOTS[@]}"; do
-          case "$_r/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
-          case "$_W/" in "$_r"/*) echo "error: WORK_DIR=$WORK is inside $_r, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
-        done
+        _ov="$(_runtime_overlap "$_W")"
+        if [ -n "$_ov" ]; then
+          echo "error: WORK_DIR=$WORK $_ov, where every launch keeps its env file and API keys" >&2
+          exit 1
+        fi
         # --- Extra shares (claude-vm.shares) ---
         # The guest declares them, so QEMU expects each one's socket: each must
         # be given its host directory, SHARE_<NAME>, or the VM could not start.
@@ -597,9 +618,10 @@
         _SHARE_RO=${shareArray (s: if s.readOnly then "1" else "0")}
         _SHARE_MP=${shareArray (s: s.mountPoint)}
         _SHARE_HOST=()
-        # What a share may not lie inside: the data dir and the runtime root,
-        # and an explicit AGENT_HOME with the siblings beside it.
-        _STATE_INSIDE=("$_DATA_DIR" "''${_RUNTIME_ROOTS[@]}")
+        # What a share may not lie inside: the data dir, and an explicit
+        # AGENT_HOME with the siblings beside it. (The runtime roots are
+        # checked by _runtime_overlap, both ways.)
+        _STATE_INSIDE=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then
           _a="$(realpath -m "$AGENT_HOME")"
           _STATE_INSIDE+=("$_a" "$_a-egress" "$_a-cri" "$_a-store")
@@ -616,9 +638,14 @@
             exit 1
           fi
           _h="$(realpath "$_h")"
-          for _s in "''${_STATE_IN[@]}" "''${_RUNTIME_ROOTS[@]}"; do
+          for _s in "''${_STATE_IN[@]}"; do
             case "$_s/" in "''${_h%/}"/*) echo "error: $_v=$_h contains $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
+          _ov="$(_runtime_overlap "$_h")"
+          if [ -n "$_ov" ]; then
+            echo "error: $_v=$_h $_ov, this launcher's state; share a directory clear of it" >&2
+            exit 1
+          fi
           for _s in "''${_STATE_INSIDE[@]}"; do
             case "''${_h%/}/" in "$_s"/*) echo "error: $_v=$_h is inside $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
