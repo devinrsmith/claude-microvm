@@ -6,6 +6,8 @@
 #     exits 124, as timeout(1) does;
 #   - a guest that ignores the button is stopped with quit once the grace is
 #     up;
+#   - one that obeys it ends the launch at once, whatever the grace, and
+#     nothing the watcher started outlives the launcher;
 #   - a VM that ends on its own first exits as it did, with nothing sent over
 #     QMP, and promptly: the watcher does not outlive it;
 #   - the limit holds with the launcher killed outright;
@@ -49,6 +51,32 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
   if [ "$(cat $L/rc)" = 124 ] && grep -q system_powerdown $L/qmp && grep -q '"quit"' $L/qmp; then
     ok "a guest that ignores the button is stopped with quit after the grace"
   else bad "ignoring guest: rc $(cat $L/rc), qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
+
+  # --- the launcher does not wait out the grace -----------------------------------
+  # The watcher's stop waits for the launcher's lock, which goes only after
+  # the launcher's cleanup; the launcher waits for the watcher in that cleanup.
+  # So the watcher must end its stop when it is told to, not when the stop has
+  # run its course (the grace, here a minute), or the launcher is held up for
+  # that long after a guest that obeyed the button, and the watcher then says
+  # the VM is still running. The caller's lock, held on fd 9 as a caller of the
+  # launcher might, must be free the moment the launcher returns: the stop,
+  # and what it sleeps on, hold it too.
+  t0=$SECONDS
+  (
+    exec 9>$TMPDIR/callerlock; flock -n 9
+    launch prompt VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$NEVER
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock true; then echo free; else echo held; fi > $TMPDIR/callerlock.state
+  )
+  L=$TMPDIR/prompt
+  if [ "$(cat $L/rc)" = 124 ] && [ $(( SECONDS - t0 )) -lt 20 ]; then
+    ok "a guest that obeys the button ends the launch within seconds, not when the grace is up"
+  else bad "obeyed the button at 1s with a grace of 60: rc $(cat $L/rc), $(( SECONDS - t0 ))s"; cat $L/out >&2; fi
+  ! grep -q "still running" $L/out && ! grep -q '"quit"' $L/qmp \
+    && ok "...with no claim that it was still running, and no quit sent" || { bad "a stale stop: $(cat $L/qmp)"; cat $L/out >&2; }
+  [ "$(cat $TMPDIR/callerlock.state)" = free ] \
+    && ok "...and nothing the watcher started holds its caller's descriptors" \
+    || bad "the lock the caller held is still held when the launcher has returned"
 
   # --- the VM ends first ----------------------------------------------------------
   ( sleep 2; touch $TMPDIR/release ) &

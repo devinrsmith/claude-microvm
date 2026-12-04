@@ -1782,20 +1782,37 @@ EOF
             exec {_INSTANCE_LOCK_FD}>&-
             if [ -n "''${_EPHEMERAL_LOCK_FD:-}" ]; then exec {_EPHEMERAL_LOCK_FD}<&-; fi
             _started=$SECONDS
-            # Ended by the launcher once QEMU has gone, and the nap with it,
-            # which would otherwise hold what the launcher's caller holds open
-            # (a lock, say) for up to a second after the launcher had returned.
+            # Ended by the launcher once QEMU has gone, and what it started
+            # with it: the nap, and a stop under way. Those would otherwise
+            # hold what the launcher's caller holds open (a lock, say) after
+            # the launcher had returned. A stop is a session of its own, so
+            # that ending it ends what it sleeps and connects with too, and
+            # it is waited for, not run in the foreground: a trap does not
+            # run until a foreground command has, and that one waits for the
+            # launcher's lock, which is released only after the launcher has
+            # ended this watcher.
             _nap=""
-            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }; exit 0' TERM
+            _stop=""
+            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }
+                  [ -z "$_stop" ] || { kill -- "-$_stop" 2>/dev/null; wait "$_stop" 2>/dev/null; }
+                  exit 0' TERM
+            _stop_vm () { # microvm-stop's options
+              ${pkgs.util-linux}/bin/setsid ${mkMicrovmStop pkgs}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
+              _stop=$!
+              local rc=0
+              wait "$_stop" || rc=$?
+              _stop=""
+              return "$rc"
+            }
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
               if ${pkgs.util-linux}/bin/flock -n "$INSTANCE_DIR/lock" true 2>/dev/null; then exit 0; fi
               if [ $(( SECONDS - _started )) -ge "$_TIMEOUT_S" ]; then
                 : > "$INSTANCE_DIR/timed-out"
                 echo "VM_TIMEOUT: $VM_TIMEOUT is up — pressing the VM's power button" >&2
-                if ! ${mkMicrovmStop pkgs}/bin/microvm-stop --timeout "$_GRACE_S" "$INSTANCE_DIR" >/dev/null 2>&1; then
+                if ! _stop_vm --timeout "$_GRACE_S"; then
                   echo "VM_TIMEOUT: still running $VM_TIMEOUT_GRACE later — stopping QEMU" >&2
-                  ${mkMicrovmStop pkgs}/bin/microvm-stop --force --timeout 30 "$INSTANCE_DIR" >/dev/null 2>&1 || true
+                  _stop_vm --force --timeout 30 || true
                 fi
                 exit 0
               fi
@@ -1869,7 +1886,9 @@ EOF
               # the sleep keeps neither the pipe nor the terminal open.
               sleep 1 {_WINSIZE_FD}>&- {_TTY_FD}<&- &
               _nap=$!
-              wait "$_nap" || true
+              # A SIGWINCH ends the wait with the sleep still running: stop
+              # and reap it, or it keeps what the caller holds open.
+              wait "$_nap" || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null || true; }
               _nap=""
             done
           ) </dev/null &
