@@ -78,14 +78,32 @@
       # launcher's env file.
       egressGuestAddr = "10.0.2.100:3128";
 
-      # Stops a running launch from outside the VM by pressing its power button
-      # over QMP; flavor-independent, since every launch's instance dir is
-      # under the same root. See scripts/microvm-stop.sh.
-      mkMicrovmStop = pkgs: pkgs.writeShellApplication {
-        name = "microvm-stop";
+      # What MICROVM_NAMESPACE may be (see "Namespace" in the launcher). It
+      # names systemd units and a directory, and a dash in a slice name is a
+      # level of nesting, so: lowercase words of letters, digits and
+      # underscores, joined by single dashes. No length of its own: what
+      # bounds it is the launcher's check on the socket paths under it. The
+      # launcher and the tools check against this one pattern.
+      namespacePattern = "^[a-z][a-z0-9_]*(-[a-z0-9_]+)*$";
+      # ...and the names the default namespace uses, which fit the pattern but
+      # would put a launch half in the default one: claude_microvm for units,
+      # claude-microvm for the directory. A namespace is always apart from it.
+      namespaceReserved = "claude_microvm claude-microvm";
+
+      # Tools for launches from outside the VM, flavor-independent since every
+      # launch's instance dir is under the same root (per namespace); each is
+      # its own script after scripts/microvm-instances.sh, which they share.
+      #   microvm-stop  presses a launch's power button over QMP
+      mkMicrovmTool = pkgs: name: pkgs.writeShellApplication {
+        inherit name;
         runtimeInputs = with pkgs; [ coreutils gnugrep jq procps socat util-linux ];
-        text = builtins.readFile ./scripts/microvm-stop.sh;
+        text = ''
+          ns_pattern=${lib.escapeShellArg namespacePattern}
+          ns_reserved=${lib.escapeShellArg namespaceReserved}
+        '' + builtins.readFile ./scripts/microvm-instances.sh
+          + builtins.readFile ./scripts/${name}.sh;
       };
+      microvmTools = pkgs: map (mkMicrovmTool pkgs) [ "microvm-stop" ];
 
       mkRunnerScript = { pkgs, runner, dataDirName, apiKeyVars, agentName, settingsFile, defaultMem, defaultVcpu, defaultCriSize, storeDiskBacked, defaultStoreSize, egressReport, egressAllowlistSources, egressProxy, flavorEndpoints, shares ? { }, guardRepoDepth }:
         let
@@ -181,16 +199,78 @@
           fi
         fi
         WORK="$(realpath "''${WORK_DIR:-$(pwd)}")"
-        # Derive project basename for host-visible identifiers
-        WORK_BASENAME="$(basename "$WORK" | tr -cd 'a-zA-Z0-9_-' | head -c 12)"
-        [ -z "$WORK_BASENAME" ] && WORK_BASENAME="root"
-        VM_ID="$WORK_BASENAME-${hostname}"
+        # --- Name ---
+        # What this launch is called where people see it: QEMU's -name and the
+        # process title (microvm@<name>-${hostname}), instance.json,
+        # unit descriptions and the session contract; and the default agent
+        # home (see "Agent home share"). MICROVM_NAME sets it, for a launcher
+        # whose WORK_DIR basename says little (every one the same, say); else
+        # it is that basename, cleaned and cut to 12 characters, as before:
+        # the cut keeps a long directory name from swamping ps, and existing
+        # default agent homes where they are. A name that is given is used
+        # whole, and checked, not cleaned: it lands in QEMU's options, where a
+        # comma separates them, and in sed replacements. Its length is
+        # unlimited here; nothing takes it but free text and, with AGENT_HOME
+        # unset, the agent home's directory name, which the filesystem caps.
+        if [ -n "''${MICROVM_NAME:-}" ]; then
+          if ! [[ "$MICROVM_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+            echo "error: MICROVM_NAME=$MICROVM_NAME is not a name: letters, digits, '_', '.' and '-'," >&2
+            echo "       starting with a letter or digit" >&2
+            exit 1
+          fi
+          NAME="$MICROVM_NAME"
+        else
+          NAME="$(basename "$WORK" | tr -cd 'a-zA-Z0-9_-' | head -c 12)"
+          [ -z "$NAME" ] && NAME="root"
+        fi
+        VM_ID="$NAME-${hostname}"
+        # What units are described as being for: the project, and the name too
+        # when one was given, since it is then not the project's basename.
+        _FOR="$WORK"
+        [ -z "''${MICROVM_NAME:-}" ] || _FOR="$NAME ($WORK)"
+
+        # --- Namespace ---
+        # MICROVM_NAMESPACE names this launch's systemd units and its runtime
+        # root, so a tool that launches VMs can keep its own apart from
+        # everyone else's: with MICROVM_NAMESPACE=custom-namespace the units
+        # are custom-namespace-<id>.*, in custom-namespace.slice — nested, by
+        # the dash, in custom.slice — and the instance dir is
+        # $XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/. The directory
+        # carries a microvm- prefix because $XDG_RUNTIME_DIR is shared with
+        # other programs' own (systemd, pulse, gnupg, doc), and a bare
+        # namespace could name one of theirs, which this launcher then chmods.
+        # microvm-stop reads
+        # the same variable, and only the variable: it is
+        # for tools that run launches of their own, not an everyday option.
+        # Unset, the names are the ones that predate it: claude_microvm for
+        # units, claude-microvm for the directory. One namespace for both, so
+        # the two can never disagree about which launches belong together.
+        NAMESPACE="''${MICROVM_NAMESPACE:-}"
+        if [ -n "$NAMESPACE" ]; then
+          _NS_PATTERN=${lib.escapeShellArg namespacePattern}
+          if ! [[ "$NAMESPACE" =~ $_NS_PATTERN ]]; then
+            echo "error: MICROVM_NAMESPACE=$NAMESPACE is not a namespace: lowercase words (a-z, 0-9, _)" >&2
+            echo "       joined by single dashes, starting with a letter" >&2
+            exit 1
+          fi
+          case " ${namespaceReserved} " in
+            *" $NAMESPACE "*)
+              echo "error: MICROVM_NAMESPACE=$NAMESPACE is a name the default namespace uses; a namespace is" >&2
+              echo "       always apart from it, so choose another" >&2
+              exit 1 ;;
+          esac
+          UNIT_NS="$NAMESPACE"
+          RUNTIME_NS="microvm-$NAMESPACE"
+        else
+          UNIT_NS="claude_microvm"
+          RUNTIME_NS="claude-microvm"
+        fi
 
         # --- Launch scope and slice ---
         # Every systemd --user unit of a launch shares one stem,
-        # claude_microvm-<id>, and sits in its own slice of that name, nested
-        # in claude_microvm.slice (a dash in a slice name is a level of
-        # nesting, hence the underscore before it):
+        # <ns>-<id>, and sits in its own slice of that name, nested in
+        # <ns>.slice. By default <ns> is claude_microvm (a dash in a slice name
+        # is a level of nesting, hence the underscore):
         #
         #   claude_microvm.slice
         #     claude_microvm-<id>.slice           this launch
@@ -234,11 +314,11 @@
           _MICROVM_ID="$(cat /proc/sys/kernel/random/uuid)"
           _MICROVM_ID="''${_MICROVM_ID//-/}"; _MICROVM_ID="''${_MICROVM_ID:0:12}"
           if _SCOPE_ERR=$(${pkgs.systemd}/bin/systemd-run --user --scope --quiet --collect -- true 2>&1); then
-            _MICROVM_SCOPE="claude_microvm-$_MICROVM_ID.scope"
+            _MICROVM_SCOPE="$UNIT_NS-$_MICROVM_ID.scope"
             export _MICROVM_ID _MICROVM_SCOPE
             exec ${pkgs.systemd}/bin/systemd-run --user --scope --quiet --collect \
-              --unit="$_MICROVM_SCOPE" --slice="claude_microvm-$_MICROVM_ID.slice" \
-              --description="$_DESCRIBE $_MICROVM_ID: the VM, for $WORK" \
+              --unit="$_MICROVM_SCOPE" --slice="$UNIT_NS-$_MICROVM_ID.slice" \
+              --description="$_DESCRIBE $_MICROVM_ID: the VM, for $_FOR" \
               -- "$0" "$@"
           fi
           echo "warning: cannot run this launch in a systemd --user scope: ''${_SCOPE_ERR:-systemd-run failed}" >&2
@@ -249,7 +329,7 @@
           exit 1
         fi
         ID="$_MICROVM_ID"
-        UNIT_STEM="claude_microvm-$ID"
+        UNIT_STEM="$UNIT_NS-$ID"
         SLICE="$UNIT_STEM.slice"
         # Every daemon this launch starts: in its slice, tagged so
         # `journalctl MICROVM_ID=<id>` finds all of their logs, and bound to
@@ -260,7 +340,7 @@
         if [ -n "$_MICROVM_SCOPE" ]; then
           _UNIT_PROPS+=(-p "BindsTo=$_MICROVM_SCOPE" -p "After=$_MICROVM_SCOPE")
         fi
-        describe () { printf -- '--description=%s %s: %s, for %s' "$_DESCRIBE" "$ID" "$1" "$WORK"; }
+        describe () { printf -- '--description=%s %s: %s, for %s' "$_DESCRIBE" "$ID" "$1" "$_FOR"; }
 
         VM_MEM="''${VM_MEM:-${toString defaultMem}}"
         VM_VCPU="''${VM_VCPU:-${toString defaultVcpu}}"
@@ -391,8 +471,32 @@
         # for lying inside the work share: a project beside ~/.my-agent-home
         # is inside that parent ($HOME) and is no overlap.
         _DATA_DIR="$(realpath -m "''${XDG_DATA_HOME:-$HOME/.local/share}/${dataDirName}")"
-        # Every launch's instance dir, its guest/env with API keys among them.
-        _RUNTIME_ROOT="$(realpath -m "$RUNTIME/claude-microvm")"
+        # Every launch's instance dir, its guest/env with API keys among them,
+        # is in a runtime root: $RUNTIME/claude-microvm, or $RUNTIME/microvm-<ns>
+        # for a namespace. A guest has no business in any of them, whichever
+        # namespace it is in itself, so they are matched by their names, not
+        # listed: that covers the roots of namespaces that have not launched
+        # yet, and a tool's own microvm-* directory, which costs nothing.
+        #
+        # This is a guard against a mistaken WORK_DIR or share, such as
+        # $XDG_RUNTIME_DIR itself, not a boundary: the files are the user's
+        # own, and whoever can edit this launcher can remove the check. Paths
+        # are compared as resolved (realpath), as for the data dir; a root that
+        # is itself a symlink to somewhere else is not followed.
+        #
+        # Says how a resolved path meets a runtime root — it is inside one, or
+        # contains them — and nothing if it clears them.
+        _RT="$(realpath -m "$RUNTIME")"
+        _runtime_overlap() { # resolved path
+          local p="''${1%/}" rel
+          case "$p/" in
+            "$_RT"/claude-microvm/*|"$_RT"/microvm-*/*)
+              rel="''${p#"$_RT"/}"
+              echo "is inside $_RT/''${rel%%/*}" ;;
+            *)
+              case "$_RT/" in "$p"/*) echo "contains $_RT/claude-microvm" ;; esac ;;
+          esac
+        }
         _STATE_IN=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then _STATE_IN+=("$(dirname "$(realpath -m "$AGENT_HOME")")"); fi
         # "" for WORK=/, so that "$_W"/* matches every absolute path.
@@ -412,8 +516,11 @@
         # The runtime root holds every running launch's env file, API keys and
         # all: a work share overlapping it would hand them to this guest. Not
         # one layout anyone relied on, so refused whatever the mode.
-        case "$_RUNTIME_ROOT/" in "$_W"/*) echo "error: WORK_DIR=$WORK contains $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
-        case "$_W/" in "$_RUNTIME_ROOT"/*) echo "error: WORK_DIR=$WORK is inside $_RUNTIME_ROOT, where every launch keeps its env file and API keys" >&2; exit 1 ;; esac
+        _ov="$(_runtime_overlap "$_W")"
+        if [ -n "$_ov" ]; then
+          echo "error: WORK_DIR=$WORK $_ov, where every launch keeps its env file and API keys" >&2
+          exit 1
+        fi
         # --- Extra shares (claude-vm.shares) ---
         # The guest declares them, so QEMU expects each one's socket: each must
         # be given its host directory, SHARE_<NAME>, or the VM could not start.
@@ -425,9 +532,10 @@
         _SHARE_RO=${shareArray (s: if s.readOnly then "1" else "0")}
         _SHARE_MP=${shareArray (s: s.mountPoint)}
         _SHARE_HOST=()
-        # What a share may not lie inside: the data dir and the runtime root,
-        # and an explicit AGENT_HOME with the siblings beside it.
-        _STATE_INSIDE=("$_DATA_DIR" "$_RUNTIME_ROOT")
+        # What a share may not lie inside: the data dir, and an explicit
+        # AGENT_HOME with the siblings beside it. (The runtime roots are
+        # checked by _runtime_overlap, both ways.)
+        _STATE_INSIDE=("$_DATA_DIR")
         if [ -n "''${AGENT_HOME:-}" ]; then
           _a="$(realpath -m "$AGENT_HOME")"
           _STATE_INSIDE+=("$_a" "$_a-egress" "$_a-cri" "$_a-store")
@@ -444,9 +552,14 @@
             exit 1
           fi
           _h="$(realpath "$_h")"
-          for _s in "''${_STATE_IN[@]}" "$_RUNTIME_ROOT"; do
+          for _s in "''${_STATE_IN[@]}"; do
             case "$_s/" in "''${_h%/}"/*) echo "error: $_v=$_h contains $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
+          _ov="$(_runtime_overlap "$_h")"
+          if [ -n "$_ov" ]; then
+            echo "error: $_v=$_h $_ov, this launcher's state; share a directory clear of it" >&2
+            exit 1
+          fi
           for _s in "''${_STATE_INSIDE[@]}"; do
             case "''${_h%/}/" in "$_s"/*) echo "error: $_v=$_h is inside $_s, this launcher's state; share a directory clear of it" >&2; exit 1 ;; esac
           done
@@ -566,7 +679,7 @@
         # Everything this launch keeps for itself lives under one directory,
         # and every path below is derived from it:
         #
-        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor
+        #   $XDG_RUNTIME_DIR/claude-microvm/     one root for every flavor (microvm-<ns>/ under a namespace)
         #     vms/<id>/                          this launch; 0700, sticky
         #       guest/                           its own --readonly virtiofsd → /run/microvm
         #         env  ca-certs/  nix-db.sqlite
@@ -589,7 +702,7 @@
           echo "error: no runtime directory: $RUNTIME does not exist (is XDG_RUNTIME_DIR set, with a user session?)" >&2
           exit 1
         fi
-        INSTANCE_ROOT="$RUNTIME/claude-microvm"
+        INSTANCE_ROOT="$RUNTIME/$RUNTIME_NS"
         # Named by the launch ID alone, like every unit of the launch: a tool
         # with an ID has the path, with nothing to search or match. What the
         # launch is — project, flavor — is in its instance.json. vms/ leaves
@@ -617,13 +730,16 @@
         # sun_path is 108 bytes, NUL included. The longest default is
         # /run/user/<uid>/claude-microvm/vms/<id>/agent-home.sock, 62 bytes for
         # a 4-digit uid, leaving room for longer uids and runtime dirs;
-        # tests/instance-share.nix checks a 7-digit uid's. A
-        # runtime dir long enough to break it would otherwise surface as QEMU
-        # or virtiofsd failing to bind, after the daemons before it had started.
+        # tests/instance-share.nix checks a 7-digit uid's. A namespace, with its
+        # microvm- prefix, takes the place of claude-microvm/ and has no length
+        # limit of its own, so this is also what bounds it: 51 characters under
+        # /run/user/<4-digit uid>. A runtime dir or namespace long enough to break it
+        # would otherwise surface as QEMU or virtiofsd failing to bind, after
+        # the daemons before it had started.
         for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "''${_SHARE_SOCK[@]}"; do
           if [ "''${#_s}" -gt 107 ]; then
             echo "error: socket path too long (''${#_s} bytes, the limit is 107): $_s" >&2
-            echo "       it is under XDG_RUNTIME_DIR=$RUNTIME; a shorter one avoids this" >&2
+            echo "       it is under XDG_RUNTIME_DIR=$RUNTIME''${NAMESPACE:+ and MICROVM_NAMESPACE=$NAMESPACE}; a shorter one avoids this" >&2
             exit 1
           fi
         done
@@ -787,11 +903,28 @@
 
         # --- Agent home share (virtiofsd) ---
         DATA_HOME="''${XDG_DATA_HOME:-$HOME/.local/share}"
-        WORK_HASH="$(echo -n "$WORK" | sha256sum | cut -c1-12)"
-        # The project's own agent home. An ephemeral launch does not use it,
-        # but its egress logs still go beside it (EGRESS_DIR below): they are
-        # the record of what the launch did, and outlive it on purpose.
-        PROJECT_HOME="$DATA_HOME/${dataDirName}/$WORK_BASENAME-$WORK_HASH"
+        # The project's own agent home, which a launch uses unless it is
+        # ephemeral or AGENT_HOME says otherwise. The default is per project:
+        # <name>-<hash of WORK>, the hash keeping apart two directories that
+        # share a basename (or its first 12 characters). A name that was given
+        # is a handle someone chose, and is the key by itself: launches with
+        # the same MICROVM_NAME share an agent home, whatever their WORK_DIR —
+        # and with it everything derived from its path below (-cri, -store,
+        # -egress). A name gets a directory of its own, by-name/<name>/, with
+        # the home in it: its siblings (home-egress, home-cri, home-store) are
+        # then names no other name can produce. Beside the home in the data
+        # dir they could be another name's home (a launch named review-cri
+        # would take review's container storage as its agent home), and
+        # by-name is no default home's name, which end in 12 hex digits. An
+        # ephemeral launch does not use it, but its egress logs still go
+        # beside it (EGRESS_DIR below): they are the record of what the
+        # launch did, and outlive it on purpose.
+        if [ -n "''${MICROVM_NAME:-}" ]; then
+          PROJECT_HOME="$DATA_HOME/${dataDirName}/by-name/$NAME/home"
+        else
+          WORK_HASH="$(echo -n "$WORK" | sha256sum | cut -c1-12)"
+          PROJECT_HOME="$DATA_HOME/${dataDirName}/$NAME-$WORK_HASH"
+        fi
         if [ "$AGENT_HOME_MODE" = ephemeral ]; then
           # On disk, not in the runtime dir: an agent home holds caches that
           # run to gigabytes. Named by the launch ID, like the instance dir,
@@ -862,17 +995,18 @@
           --argjson shares "$_SHARES_JSON" \
           --argjson timeout "$_TIMEOUT_S" --argjson timeoutGrace "$_GRACE_S" \
           --argjson pid "$$" --arg flavor ${lib.escapeShellArg agentName} \
-          --arg vmId "$VM_ID" --arg id "$ID" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          --arg name "$NAME" --arg vmId "$VM_ID" --arg id "$ID" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
           --arg work "$WORK" --arg agentHome "$AGENT_DIR" --arg agentHomeMode "$AGENT_HOME_MODE" --arg guest "$INSTANCE_GUEST" \
-          --arg egressPolicy "$EGRESS_POLICY" \
+          --arg egressPolicy "$EGRESS_POLICY" --arg namespace "$NAMESPACE" \
           --arg qmp "$QMP_SOCK" --arg workSock "$SOCK" --arg agentHomeSock "$AGENT_SOCK" --arg guestSock "$GUEST_SOCK" \
           --arg scopeUnit "$_MICROVM_SCOPE" --arg slice "$SLICE" \
           --arg workUnit "$UNIT" --arg agentHomeUnit "$AGENT_UNIT" --arg guestUnit "$GUEST_UNIT" --arg egressUnit "$_EGRESS_UNIT_NAME" \
-          '{version: 1, pid: $pid, flavor: $flavor, vmId: $vmId, id: $id, started: $started,
+          '{version: 1, pid: $pid, flavor: $flavor, name: $name, vmId: $vmId, id: $id, started: $started,
             work: $work, agentHome: $agentHome, agentHomeMode: $agentHomeMode, guest: $guest, guestMount: "/run/microvm",
             egressPolicy: $egressPolicy,
             shares: $shares,
             timeout: (if $timeout == 0 then null else {seconds: $timeout, graceSeconds: $timeoutGrace} end),
+            namespace: (if $namespace == "" then null else $namespace end),
             sockets: {qmp: $qmp, work: $workSock, agentHome: $agentHomeSock, guest: $guestSock},
             slice: $slice,
             units: {scope: (if $scopeUnit == "" then null else $scopeUnit end), work: $workUnit, agentHome: $agentHomeUnit, guest: $guestUnit,
@@ -1685,7 +1819,7 @@ EOF
         fi
         # The handle on this launch from outside the VM: its units, its slice,
         # its journal tag and its instance dir all carry the ID.
-        _row launch "" "$ID · $INSTANCE_DIR/"
+        _row launch "" "$NAME · $ID · $INSTANCE_DIR/"
         # microvm-stop presses the VM's power button over QMP, so the guest
         # shuts down cleanly and this launcher cleans up — with or without a
         # scope. Stopping the slice is no substitute: it kills QEMU outright,
@@ -1697,7 +1831,7 @@ EOF
           *) _STOP_CMD=microvm-stop ;;
         esac
         [ -x "$_STOP_CMD" ] || _STOP_CMD=microvm-stop
-        _hint "stop: $_STOP_CMD $ID"
+        _hint "stop: ''${NAMESPACE:+MICROVM_NAMESPACE=$NAMESPACE }$_STOP_CMD $ID"
         echo "$_C_D────────────────────────────────────────────────────────────────────────────────$_C_0"
         # The contract is the last thing before the kernel's boot log scrolls
         # it away, so pause on it — but only with a terminal to read it and a
@@ -1796,7 +1930,7 @@ EOF
             # only after the launcher has ended this watcher.
             trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done; wait; exit 0' TERM
             _stop_vm () { # microvm-stop's options
-              ${pkgs.util-linux}/bin/setsid ${mkMicrovmStop pkgs}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
+              ${pkgs.util-linux}/bin/setsid ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
               wait "$!"
             }
             while :; do
@@ -2032,7 +2166,7 @@ EOF
         # contract and result/bin/ has both.
         in pkgs.symlinkJoin {
           name = "microvm-run";
-          paths = [ launcher (mkMicrovmStop pkgs) ];
+          paths = [ launcher ] ++ microvmTools pkgs;
           meta.mainProgram = "microvm-run";
           # The script itself, for tests that read its text at eval time.
           passthru = { inherit launcher; };
@@ -2175,7 +2309,7 @@ EOF
           inherit (policyPkgs) egress-report egress-proxy;
           # Also in every flavor's package, beside microvm-run; on its own for
           # whatever drives launches from outside (`nix run .#microvm-stop`).
-          microvm-stop = mkMicrovmStop pkgs;
+          microvm-stop = mkMicrovmTool pkgs "microvm-stop";
         } //
         builtins.mapAttrs (name: flavor: mkRunner {
           inherit system;
