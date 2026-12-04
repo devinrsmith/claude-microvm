@@ -98,6 +98,16 @@ pkgs.runCommand "extra-shares" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pk
   mkdir -p $XDG_RUNTIME_DIR/claude-microvm/vms
   refused over-runtime "contains $XDG_RUNTIME_DIR/claude-microvm" SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR
   refused in-runtime "is inside $XDG_RUNTIME_DIR/claude-microvm" SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR/claude-microvm/vms
+  # A namespace has a root of its own, and a namespaced guest may reach
+  # neither it nor the default one.
+  mkdir -p $XDG_RUNTIME_DIR/microvm-guardns/vms
+  refused in-ns-runtime "is inside $XDG_RUNTIME_DIR/microvm-guardns" MICROVM_NAMESPACE=guardns SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR/microvm-guardns/vms
+  refused ns-in-default "is inside $XDG_RUNTIME_DIR/claude-microvm" MICROVM_NAMESPACE=guardns SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR/claude-microvm/vms
+  refused over-ns-runtime "contains $XDG_RUNTIME_DIR/" MICROVM_NAMESPACE=guardns SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR
+  # Another namespace's root, from a namespaced launch and from the default one.
+  mkdir -p $XDG_RUNTIME_DIR/microvm-other/vms
+  refused in-other-ns "is inside $XDG_RUNTIME_DIR/microvm-other" MICROVM_NAMESPACE=guardns SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR/microvm-other/vms
+  refused default-in-ns "is inside $XDG_RUNTIME_DIR/microvm-guardns" SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$XDG_RUNTIME_DIR/microvm-guardns/vms
   # An explicit AGENT_HOME's egress logs, beside it.
   mkdir -p $TMPDIR/ah $TMPDIR/ah-egress
   refused in-egress "is inside $TMPDIR/ah-egress" AGENT_HOME=$TMPDIR/ah SHARE_AUDIT_OUT=$TMPDIR/out SHARE_SKILL=$TMPDIR/ah-egress
