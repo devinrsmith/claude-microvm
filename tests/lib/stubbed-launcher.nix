@@ -16,7 +16,9 @@
 #              over QMP when QMP=1 has it answer QMP (commands in qmp,
 #              powered-off once off; QMP_IGNORE_POWERDOWN=1 ignores the
 #              power button). SETSID_DELAY=<seconds> holds the VM_TIMEOUT
-#              watcher's stop that long before it becomes a session of its own.
+#              watcher's stop that long before it becomes a session of its own;
+#              SETSID_STUBBORN=1 makes the stop one whose descendant takes a
+#              second to end once told to.
 { pkgs, runner }:
 
 rec {
@@ -75,10 +77,23 @@ rec {
   # that has been started but is not yet a session of its own. The wait is a
   # builtin read, so there is no child of the stub's to outlive it.
   mkfifo $STUBS/never
+  # SETSID_STUBBORN=1 replaces the command with a stop whose descendant takes
+  # a second to end once it is told to: it has the caller's descriptors until
+  # then, and nothing waits for it but the group.
   cat > $STUBS/setsid <<'EOF'
   #!${pkgs.bash}/bin/bash
   if [ -n "''${SETSID_DELAY:-}" ]; then exec 3<> "$STUBS/never"; read -t "$SETSID_DELAY" -u 3 || true; fi
+  [ -z "''${SETSID_STUBBORN:-}" ] || set -- "$STUBS/stubborn"
   exec ${pkgs.util-linux}/bin/setsid "$@"
+  EOF
+  cat > $STUBS/stubborn <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  (
+    exec 3<> "$STUBS/never"
+    trap 'sleep 1; exit 0' TERM
+    while :; do read -t 0.1 -u 3 || true; done
+  ) &
+  wait
   EOF
   cat > $STUBS/systemctl <<'EOF'
   #!${pkgs.bash}/bin/bash
