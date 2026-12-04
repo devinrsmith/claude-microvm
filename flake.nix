@@ -2054,7 +2054,17 @@ EOF
             # foreground: a trap does not run until a foreground command has,
             # and that one waits for the launcher's lock, which is released
             # only after the launcher has ended this watcher.
-            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done; wait; exit 0' TERM
+            # The trap then waits for the group to be empty, since a wait is
+            # only for the stop's own process and what it started may take a
+            # moment to end (bounded: it is polled for two seconds at most, in all).
+            trap '_js="$(jobs -p)"
+                  for _j in $_js; do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done
+                  wait
+                  _n=0
+                  for _j in $_js; do
+                    while kill -0 -- "-$_j" 2>/dev/null && [ "$_n" -lt 40 ]; do sleep 0.05; _n=$((_n + 1)); done
+                  done
+                  exit 0' TERM
             _stop_vm () { # microvm-stop's options
               ${pkgs.util-linux}/bin/setsid ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
               wait "$!"

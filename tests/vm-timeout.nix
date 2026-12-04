@@ -96,6 +96,21 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
     ok "a stop not yet its own session is ended with the watcher: the launcher returns at once, the caller's lock free, no button pressed"
   else bad "stop ended late or left behind: $(( SECONDS - t0 ))s, lock $(cat $TMPDIR/callerlock2.state), qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
 
+  # The stop has a descendant that takes a second to end once told to, as a
+  # sleep or a socket client might: the launcher must not return, and the
+  # caller's lock must not be held, while it is still there.
+  ( sleep 3; touch $TMPDIR/release-stubborn ) &
+  (
+    exec 9>$TMPDIR/callerlock3; flock -n 9
+    launch stubborn VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$TMPDIR/release-stubborn SETSID_STUBBORN=1
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock3 true; then echo free; else echo held; fi > $TMPDIR/callerlock3.state
+  )
+  wait
+  [ "$(cat $TMPDIR/callerlock3.state)" = free ] \
+    && ok "a descendant of the stop that is slow to end is gone when the launcher returns" \
+    || bad "a descendant of the stop still held the caller's lock when the launcher returned"
+
   # --- the VM ends first ----------------------------------------------------------
   ( sleep 2; touch $TMPDIR/release ) &
   t0=$SECONDS
