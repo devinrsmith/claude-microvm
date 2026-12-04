@@ -15,7 +15,8 @@
 #              running until that file appears, or until it is powered off
 #              over QMP when QMP=1 has it answer QMP (commands in qmp,
 #              powered-off once off; QMP_IGNORE_POWERDOWN=1 ignores the
-#              power button).
+#              power button). SETSID_DELAY=<seconds> holds the VM_TIMEOUT
+#              watcher's stop that long before it becomes a session of its own.
 { pkgs, runner }:
 
 rec {
@@ -28,11 +29,13 @@ rec {
     sed -E \
       -e 's|/nix/store/[^/ ]*-systemd-[^/ ]*/bin/systemd-run|"$STUBS/systemd-run"|g' \
       -e 's|/nix/store/[^/ ]*-systemd-[^/ ]*/bin/systemctl|"$STUBS/systemctl"|g' \
+      -e 's|/nix/store/[^/ ]*-util-linux-[^/ ]*/bin/setsid|"$STUBS/setsid"|g' \
       -e 's|^( *)bash <\(|\1"$STUBS/qemu" <(|' \
       -e 's|/nix/var/nix/db/db\.sqlite|"$HOST_DB"|g' \
       ${runner}/bin/microvm-run > $out/bin/microvm-run
     grep -q '"$STUBS/qemu" <(' $out/bin/microvm-run || { echo "the QEMU invocation moved; update the stub pattern" >&2; exit 1; }
     grep -q '"$STUBS/systemd-run"' $out/bin/microvm-run || { echo "no systemd-run to stub" >&2; exit 1; }
+    grep -q '"$STUBS/setsid"' $out/bin/microvm-run || { echo "no setsid to stub" >&2; exit 1; }
     chmod +x $out/bin/microvm-run
   '';
 
@@ -67,6 +70,15 @@ rec {
   for a in "$@"; do case "$a" in --socket-path=*) sock="''${a#--socket-path=}" ;; esac; done
   ${pkgs.socat}/bin/socat UNIX-LISTEN:"$sock",fork /dev/null &
   echo $! > "$LOG/$unit.pid"
+  EOF
+  # setsid: the real one, after SETSID_DELAY seconds if that is set — a stop
+  # that has been started but is not yet a session of its own. The wait is a
+  # builtin read, so there is no child of the stub's to outlive it.
+  mkfifo $STUBS/never
+  cat > $STUBS/setsid <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  if [ -n "''${SETSID_DELAY:-}" ]; then exec 3<> "$STUBS/never"; read -t "$SETSID_DELAY" -u 3 || true; fi
+  exec ${pkgs.util-linux}/bin/setsid "$@"
   EOF
   cat > $STUBS/systemctl <<'EOF'
   #!${pkgs.bash}/bin/bash

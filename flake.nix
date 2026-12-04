@@ -2045,24 +2045,19 @@ EOF
             # Ended by the launcher once QEMU has gone, and what it started
             # with it: the nap, and a stop under way. Those would otherwise
             # hold what the launcher's caller holds open (a lock, say) after
-            # the launcher had returned. A stop is a session of its own, so
-            # that ending it ends what it sleeps and connects with too, and
-            # it is waited for, not run in the foreground: a trap does not
-            # run until a foreground command has, and that one waits for the
-            # launcher's lock, which is released only after the launcher has
-            # ended this watcher.
-            _nap=""
-            _stop=""
-            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }
-                  [ -z "$_stop" ] || { kill -- "-$_stop" 2>/dev/null; wait "$_stop" 2>/dev/null; }
-                  exit 0' TERM
+            # the launcher had returned. They are found in the job table, not
+            # by a pid kept in a variable, which a signal could beat to it. A
+            # stop is a session of its own, so that ending it ends what it
+            # sleeps and connects with too: the process first, so that it
+            # starts nothing more, then its group, which exists only once
+            # setsid has run. A stop is waited for, not run in the
+            # foreground: a trap does not run until a foreground command has,
+            # and that one waits for the launcher's lock, which is released
+            # only after the launcher has ended this watcher.
+            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done; wait; exit 0' TERM
             _stop_vm () { # microvm-stop's options
               ${pkgs.util-linux}/bin/setsid ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
-              _stop=$!
-              local rc=0
-              wait "$_stop" || rc=$?
-              _stop=""
-              return "$rc"
+              wait "$!"
             }
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
@@ -2077,9 +2072,7 @@ EOF
                 exit 0
               fi
               sleep 1 &
-              _nap=$!
-              wait "$_nap" || true
-              _nap=""
+              wait "$!" || true
             done
           ) </dev/null &
           _TIMEOUT_PID=$!
@@ -2136,8 +2129,7 @@ EOF
             # it inherited whatever the launcher's caller holds open (a lock,
             # say), which it would keep for up to a second after the launcher
             # had returned.
-            _nap=""
-            trap '[ -z "$_nap" ] || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null; }; exit 0' TERM
+            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null; done; wait; exit 0' TERM
             _send_size
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
@@ -2145,11 +2137,9 @@ EOF
               # A wait, not a plain sleep, so a SIGWINCH is handled at once;
               # the sleep keeps neither the pipe nor the terminal open.
               sleep 1 {_WINSIZE_FD}>&- {_TTY_FD}<&- &
-              _nap=$!
-              # A SIGWINCH ends the wait with the sleep still running: stop
-              # and reap it, or it keeps what the caller holds open.
-              wait "$_nap" || { kill "$_nap" 2>/dev/null; wait "$_nap" 2>/dev/null || true; }
-              _nap=""
+              # A SIGWINCH ends the wait with the sleep still running; it is
+              # still in the job table, so the trap above ends it with the rest.
+              wait "$!" || true
             done
           ) </dev/null &
           _WINSIZE_PID=$!
