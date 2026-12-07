@@ -1930,13 +1930,16 @@ EOF
             # only after the launcher has ended this watcher.
             # The trap then waits for the group to be empty, since a wait is
             # only for the stop's own process and what it started may take a
-            # moment to end (bounded: it is polled for two seconds at most, in all).
+            # moment to end (bounded: it is polled for two seconds at most, in all,
+            # and what is still there then is killed, since it holds the caller's
+            # descriptors).
             trap '_js="$(jobs -p)"
                   for _j in $_js; do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done
                   wait
                   _n=0
                   for _j in $_js; do
                     while kill -0 -- "-$_j" 2>/dev/null && [ "$_n" -lt 40 ]; do sleep 0.05; _n=$((_n + 1)); done
+                    kill -0 -- "-$_j" 2>/dev/null && kill -KILL -- "-$_j" 2>/dev/null
                   done
                   exit 0' TERM
             _stop_vm () { # microvm-stop's options

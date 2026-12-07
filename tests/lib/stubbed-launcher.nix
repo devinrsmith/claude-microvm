@@ -18,7 +18,8 @@
 #              power button). SETSID_DELAY=<seconds> holds the VM_TIMEOUT
 #              watcher's stop that long before it becomes a session of its own;
 #              SETSID_STUBBORN=1 makes the stop one whose descendant takes a
-#              second to end once told to.
+#              second to end once told to (SETSID_STUBBORN=ignore: one that
+#              ignores TERM, and ends only when killed).
 { pkgs, runner }:
 
 rec {
@@ -90,8 +91,9 @@ rec {
   #!${pkgs.bash}/bin/bash
   (
     exec 3<> "$STUBS/never"
-    trap 'sleep 1; exit 0' TERM
-    while :; do read -t 0.1 -u 3 || true; done
+    if [ "''${SETSID_STUBBORN:-}" = ignore ]; then trap "" TERM; else trap 'sleep 1; exit 0' TERM; fi
+    # bounded, so that a launcher that fails to kill it leaves nothing for long
+    for _ in $(seq 300); do read -t 0.1 -u 3 || true; done
   ) &
   wait
   EOF
