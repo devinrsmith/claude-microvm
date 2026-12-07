@@ -111,6 +111,25 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
     && ok "a descendant of the stop that is slow to end is gone when the launcher returns" \
     || bad "a descendant of the stop still held the caller's lock when the launcher returned"
 
+  # a descendant of the stop that ignores TERM: told to end, it never does, and
+  # it has the caller's descriptors; the launcher must kill it, and still return
+  # within the bound.
+  ( sleep 3; touch $TMPDIR/release-deaf ) &
+  t0=$SECONDS
+  (
+    exec 9>$TMPDIR/callerlock4; flock -n 9
+    launch deaf VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$TMPDIR/release-deaf SETSID_STUBBORN=ignore
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock4 true; then echo free; else echo held; fi > $TMPDIR/callerlock4.state
+  )
+  wait
+  [ "$(cat $TMPDIR/callerlock4.state)" = free ] \
+    && ok "a descendant of the stop that ignores TERM is killed, and the caller's lock is free" \
+    || bad "a descendant of the stop that ignores TERM still held the caller's lock when the launcher returned"
+  [ $((SECONDS - t0)) -lt 12 ] \
+    && ok "the launcher still returns promptly then" \
+    || bad "the launcher took $((SECONDS - t0))s with a stop's descendant that ignores TERM"
+
   # --- the VM ends first ----------------------------------------------------------
   ( sleep 2; touch $TMPDIR/release ) &
   t0=$SECONDS
