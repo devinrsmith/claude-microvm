@@ -35,7 +35,7 @@
     # egress-report, and the generic allowlist. This flake keeps only the
     # consumer glue — the launcher and the agent-specific allowlists.
     microvm-policy = {
-      url = "github:nix-gizmos/microvm-policy/v0.7.0";
+      url = "github:nix-gizmos/microvm-policy/v0.8.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -64,10 +64,18 @@
       # usage names the proxy's token parser for the endpoint's responses
       # (only "anthropic" exists): set, the session's tokens are counted, and
       # API_BUDGET_TOKENS can cap them; unset, only requests are.
+      # tunnel is the default for the proxy's CONNECT to the upstream host
+      # (EGRESS_BUILTIN_TUNNEL overrides it): "closed" refuses it, so a token
+      # the guest holds itself (OAuth) reaches only the granted paths, within
+      # the budget (microvm-policy#14). Claude Code sends only /v1/messages
+      # through the endpoint and some calls to api.anthropic.com directly;
+      # measured, it works with those refused (prompts, tools, /status,
+      # /usage; the OAuth refresh goes to platform.claude.com). Gemini's and
+      # Codex's hosts are not measured yet, so they stay "open".
       egressEndpoints = rec {
-        claude = [ { prefix = "/anthropic"; upstream = "https://api.anthropic.com"; keyVar = "ANTHROPIC_API_KEY"; header = "x-api-key"; baseUrlVar = "ANTHROPIC_BASE_URL"; allowedPaths = [ "/v1/messages$" "/v1/messages/count_tokens$" ]; usage = "anthropic"; } ];
-        gemini = [ { prefix = "/gemini"; upstream = "https://generativelanguage.googleapis.com"; keyVar = "GEMINI_API_KEY"; header = "x-goog-api-key"; baseUrlVar = "GOOGLE_GEMINI_BASE_URL"; allowedPaths = [ "/v1beta/models" "/v1/models" ]; } ];
-        codex  = [ { prefix = "/openai"; upstream = "https://api.openai.com"; keyVar = "OPENAI_API_KEY"; header = "authorization"; baseUrlVar = "OPENAI_BASE_URL"; allowedPaths = [ "/v1/responses" "/v1/chat/completions" "/v1/models" ]; } ];
+        claude = [ { prefix = "/anthropic"; upstream = "https://api.anthropic.com"; keyVar = "ANTHROPIC_API_KEY"; header = "x-api-key"; baseUrlVar = "ANTHROPIC_BASE_URL"; allowedPaths = [ "/v1/messages$" "/v1/messages/count_tokens$" ]; usage = "anthropic"; tunnel = "closed"; } ];
+        gemini = [ { prefix = "/gemini"; upstream = "https://generativelanguage.googleapis.com"; keyVar = "GEMINI_API_KEY"; header = "x-goog-api-key"; baseUrlVar = "GOOGLE_GEMINI_BASE_URL"; allowedPaths = [ "/v1beta/models" "/v1/models" ]; tunnel = "open"; } ];
+        codex  = [ { prefix = "/openai"; upstream = "https://api.openai.com"; keyVar = "OPENAI_API_KEY"; header = "authorization"; baseUrlVar = "OPENAI_BASE_URL"; allowedPaths = [ "/v1/responses" "/v1/chat/completions" "/v1/models" ]; tunnel = "open"; } ];
         pi = claude ++ gemini ++ codex;
       };
 
@@ -134,10 +142,12 @@
           # Bash fragments for the shadow/enforce wiring, one per endpoint.
           # keyEnv is decided at launch: the var's presence on the host picks
           # between injection and OAuth passthrough.
-          # "<host> <path>,<path>" per endpoint, ";"-joined, for the contract's
-          # note on a deny that covers one (scripts/egress-rules.awk).
-          egressEndpointHosts = lib.concatMapStringsSep ";" (ep:
-            "${lib.head (lib.splitString "/" (lib.removePrefix "https://" ep.upstream))} ${lib.concatStringsSep "," ep.allowedPaths}") flavorEndpoints;
+          # "<host>\t\t<rule>\t<rule>…" per endpoint, one per line, for the
+          # contract's note on a deny that covers one (scripts/egress-rules.awk);
+          # the empty field is a user endpoint's name (EGRESS_ENDPOINTS). Tabs,
+          # since a rule with a method holds a space.
+          egressEndpointHosts = lib.concatMapStringsSep "\n" (ep: lib.concatStringsSep "\t"
+            ([ (lib.head (lib.splitString "/" (lib.removePrefix "https://" ep.upstream))) "" ] ++ ep.allowedPaths)) flavorEndpoints;
           egressEndpointJson = lib.concatMapStringsSep "\n" (ep: ''
             _EGRESS_EP_KEYENV=""
             if [ -n "''${${ep.keyVar}:-}" ]; then _EGRESS_EP_KEYENV="${ep.keyVar}"; fi
@@ -148,7 +158,7 @@
             if [ -n "$_EGRESS_BUDGET_REQUESTS$_EGRESS_EP_TOKENS" ]; then
               _EGRESS_EP_BUDGET=",\"budget\":{\"maxRequests\":''${_EGRESS_BUDGET_REQUESTS:-0},\"maxTokens\":''${_EGRESS_EP_TOKENS:-0}}"
             fi
-            _EGRESS_EPS="$_EGRESS_EPS,{\"prefix\":\"${ep.prefix}\",\"upstream\":\"${ep.upstream}\",\"keyEnv\":\"$_EGRESS_EP_KEYENV\",\"header\":\"${ep.header}\",\"allowedPaths\":${lib.replaceStrings [ "\"" ] [ "\\\"" ] (builtins.toJSON ep.allowedPaths)}${lib.optionalString (ep ? usage) ",\\\"usage\\\":\\\"${ep.usage}\\\""}$_EGRESS_EP_BUDGET}"'') flavorEndpoints;
+            _EGRESS_EPS="$_EGRESS_EPS,{\"prefix\":\"${ep.prefix}\",\"upstream\":\"${ep.upstream}\",\"keyEnv\":\"$_EGRESS_EP_KEYENV\",\"header\":\"${ep.header}\",\"allowedPaths\":${lib.replaceStrings [ "\"" ] [ "\\\"" ] (builtins.toJSON ep.allowedPaths)},\"tunnel\":\"''${EGRESS_BUILTIN_TUNNEL:-${ep.tunnel}}\"${lib.optionalString (ep ? usage) ",\\\"usage\\\":\\\"${ep.usage}\\\""}$_EGRESS_EP_BUDGET}"'') flavorEndpoints;
           # The endpoints whose tokens the proxy can count.
           egressMetered = lib.filter (ep: ep ? usage) flavorEndpoints;
           egressProxySetenv = lib.concatMapStringsSep "\n" (ep: ''
@@ -459,6 +469,88 @@
           echo "error: API_BUDGET_TOKENS: the egress proxy cannot count ${agentName}'s tokens (it reads only Anthropic's usage); API_BUDGET_REQUESTS caps it by requests" >&2
           exit 1
         fi'' else ""}
+        # EGRESS_BUILTIN_TUNNEL: open|closed for the built-in model endpoints'
+        # hosts, overriding each endpoint's default (egressEndpoints.tunnel;
+        # README "Sealed modes"). Only the sealed modes have a proxy to apply it.
+        case "''${EGRESS_BUILTIN_TUNNEL:-}" in
+          "" | open | closed) ;;
+          *)
+            echo "error: EGRESS_BUILTIN_TUNNEL must be open or closed, not '$EGRESS_BUILTIN_TUNNEL'" >&2
+            exit 1 ;;
+        esac
+        if [ -n "''${EGRESS_BUILTIN_TUNNEL:-}" ] && [ "$EGRESS_POLICY" != shadow ] && [ "$EGRESS_POLICY" != enforce ]; then
+          echo "warning: EGRESS_BUILTIN_TUNNEL is only read by EGRESS_POLICY=shadow|enforce — ignored" >&2
+        fi
+        # EGRESS_ENDPOINTS: user-defined credentialed endpoints (README
+        # "User-defined endpoints"), served by the sealed modes' proxy as the
+        # model APIs are — the credential stays on the host. Checked here,
+        # before anything starts, and normalised once (scripts/
+        # egress-endpoints.jq) into _EGRESS_USER_EPS, which the proxy config,
+        # the guest's env and git config, the contract and the launch record
+        # all read; _EGRESS_USER_HOSTS feeds the contract's deny notes
+        # (scripts/egress-rules.awk). Outside shadow/enforce it is an error, as
+        # a budget is: nothing would hold the credential back.
+        # tests/egress-config.nix extracts the region between these markers
+        # and runs it on fixtures; keep it self-contained on EGRESS_ENDPOINTS,
+        # EGRESS_POLICY, EXTRA_ENV and the credentials' own variables.
+        # BEGIN egress-endpoints
+        _EGRESS_USER_EPS="[]"
+        _EGRESS_USER_HOSTS=""
+        if [ -n "''${EGRESS_ENDPOINTS:-}" ]; then
+          case "$EGRESS_POLICY" in
+            shadow|enforce) ;;
+            *)
+              echo "error: EGRESS_ENDPOINTS needs EGRESS_POLICY=shadow|enforce: the egress proxy is what holds the credentials and applies the rules" >&2
+              exit 1 ;;
+          esac
+          if [ ! -f "$EGRESS_ENDPOINTS" ] || [ ! -r "$EGRESS_ENDPOINTS" ]; then
+            echo "error: EGRESS_ENDPOINTS=$EGRESS_ENDPOINTS is not a readable file" >&2
+            exit 1
+          fi
+          if ! _EGRESS_EP_CHECK="$(${pkgs.jq}/bin/jq -c \
+                --argjson reserved ${lib.escapeShellArg (builtins.toJSON (map (ep: lib.removePrefix "/" ep.prefix) egressEndpoints.pi))} \
+                --arg guest ${lib.escapeShellArg egressGuestAddr} \
+                -f ${./scripts/egress-endpoints.jq} "$EGRESS_ENDPOINTS" 2>&1)"; then
+            echo "error: EGRESS_ENDPOINTS=$EGRESS_ENDPOINTS is not valid JSON: $_EGRESS_EP_CHECK" >&2
+            exit 1
+          fi
+          # jq reads an empty or blank file as no document at all, and says
+          # nothing; [] is the way to name no endpoints.
+          if [ -z "$_EGRESS_EP_CHECK" ]; then
+            echo "error: EGRESS_ENDPOINTS=$EGRESS_ENDPOINTS holds no JSON document (an empty list is [])" >&2
+            exit 1
+          fi
+          if [ "$(${pkgs.jq}/bin/jq -r 'has("errors")' <<< "$_EGRESS_EP_CHECK")" = true ]; then
+            echo "error: EGRESS_ENDPOINTS=$EGRESS_ENDPOINTS:" >&2
+            ${pkgs.jq}/bin/jq -r '.errors[] | "       " + .' <<< "$_EGRESS_EP_CHECK" >&2
+            exit 1
+          fi
+          _EGRESS_USER_EPS="$(${pkgs.jq}/bin/jq -c '.endpoints' <<< "$_EGRESS_EP_CHECK")"
+          # What only the host can tell: the credential is there. Names only
+          # in every message, never a value.
+          _EGRESS_EP_BAD=0
+          while IFS=$'\t' read -r _n _kind _c; do
+            _env="" _file=""
+            if [ "$_kind" = env ]; then _env="$_c"; else _file="$_c"; fi
+            if [ -n "$_env" ] && [ -z "''${!_env:-}" ]; then
+              echo "error: EGRESS_ENDPOINTS: $_n: credential.env $_env is not set (or empty) on the host" >&2
+              _EGRESS_EP_BAD=1
+            elif [ -n "$_file" ] && { [ ! -f "$_file" ] || [ ! -r "$_file" ]; }; then
+              echo "error: EGRESS_ENDPOINTS: $_n: credential.file $_file is not a readable file" >&2
+              _EGRESS_EP_BAD=1
+            fi
+            # EXTRA_ENV forwarding the same variable hands the guest what the
+            # endpoint exists to keep out of it.
+            _EX=",''${EXTRA_ENV:-},"; _EX="''${_EX//[[:space:]]/}"
+            if [ -n "$_env" ] && [[ "$_EX" == *",$_env,"* || "$_EX" == *",$_env="* ]]; then
+              echo "warning: EGRESS_ENDPOINTS: $_n: EXTRA_ENV forwards $_env, its credential, into the guest" >&2
+            fi
+          done < <(${pkgs.jq}/bin/jq -r '.[] | [.name, (.credential | keys[0]), (.credential.env // .credential.file)] | @tsv' <<< "$_EGRESS_USER_EPS")
+          [ "$_EGRESS_EP_BAD" = 0 ] || exit 1
+          # "<host>\t<name>\t<rule>\t<rule>…", one line per endpoint.
+          _EGRESS_USER_HOSTS="$(${pkgs.jq}/bin/jq -r '.[] | [.host, .name] + .allowedPaths | join("\t")' <<< "$_EGRESS_USER_EPS")"
+        fi
+        # END egress-endpoints
         if ! [[ "''${EGRESS_PCAP_MAXLEN:-4096}" =~ ^[0-9]+$ ]]; then
           echo "error: EGRESS_PCAP_MAXLEN must be an integer (captured bytes per packet)" >&2
           exit 1
@@ -602,6 +694,27 @@
           done
           _SHARE_HOST+=("$_h")
         done
+        # EGRESS_ENDPOINTS' key files stay on the host: one inside a share is
+        # in the guest's reach, read-only or not — the work share, an agent
+        # home (the data dir holds them all, or AGENT_HOME), an extra share,
+        # the runtime roots the instance shares live in. Resolved, as above.
+        while IFS= read -r _cf; do
+          _c="$(realpath -m "$_cf")"
+          _where=""
+          case "$_c/" in "$_W"/*) _where="inside WORK_DIR=$WORK" ;; esac
+          case "$_c/" in "$_DATA_DIR"/*) _where="inside $_DATA_DIR, where the agent homes are" ;; esac
+          if [ -n "''${AGENT_HOME:-}" ]; then
+            case "$_c/" in "$(realpath -m "$AGENT_HOME")"/*) _where="inside AGENT_HOME=$AGENT_HOME" ;; esac
+          fi
+          for _h in "''${_SHARE_HOST[@]}"; do
+            case "$_c/" in "''${_h%/}"/*) _where="inside the share $_h" ;; esac
+          done
+          if [ -z "$_where" ]; then _where="$(_runtime_overlap "$_c")"; _where="''${_where#is }"; fi
+          if [ -n "$_where" ]; then
+            echo "error: EGRESS_ENDPOINTS: credential.file $_cf is $_where, in the guest's reach; keep it outside every share" >&2
+            exit 1
+          fi
+        done < <(${pkgs.jq}/bin/jq -r '.[].credential.file // empty' <<< "$_EGRESS_USER_EPS")
         # virtiofsd's --cache policy for the /work share; the agent-home share
         # keeps the default. See README "Work share caching".
         WORK_CACHE="''${WORK_CACHE:-auto}"
@@ -670,6 +783,7 @@
         _EGRESS_ALLOWLIST_FILE=""
         _EGRESS_PORTFILE=""
         _EGRESS_PROXY_CFG=""
+        _EGRESS_CLOSED_HOSTS="[]"
         _EGRESS_RULES=""
         _CONTRACT_EXTRA=""
         # Colour for the session contract: only on a terminal, and never with
@@ -1019,6 +1133,15 @@
         if [ ! -d "$AGENT_DIR" ]; then
           mkdir -p "$AGENT_DIR"
         fi
+        # EGRESS_ENDPOINTS' key files against the agent home as it resolves,
+        # now that it is chosen: a default home may be a symlink to somewhere
+        # outside the data dir, which the check above does not reach.
+        while IFS= read -r _cf; do
+          case "$(realpath -m "$_cf")/" in "''${AGENT_DIR%/}"/*)
+            echo "error: EGRESS_ENDPOINTS: credential.file $_cf is inside the agent home $AGENT_DIR, in the guest's reach; keep it outside every share" >&2
+            exit 1 ;;
+          esac
+        done < <(${pkgs.jq}/bin/jq -r '.[].credential.file // empty' <<< "$_EGRESS_USER_EPS")
 
         # What this instance is, for anything that lists running VMs: read
         # this rather than parsing the directory name. `units` are the
@@ -1130,6 +1253,8 @@
             # self-contained on EGRESS_BUILTIN, EGRESS_ALLOWLIST, EGRESS_ALLOW,
             # EGRESS_DENY, EGRESS_POLICY and the _EGRESS_* / _C_* variables.
             # BEGIN egress-allowlist
+            _EGRESS_EP_HOSTS=${lib.escapeShellArg egressEndpointHosts}
+            if [ -n "''${_EGRESS_USER_HOSTS:-}" ]; then _EGRESS_EP_HOSTS="$_EGRESS_EP_HOSTS"$'\n'"$_EGRESS_USER_HOSTS"; fi
             {
               if [ "$EGRESS_BUILTIN" = 1 ]; then
               ${lib.concatMapStrings (s: ''
@@ -1148,12 +1273,26 @@
               fi
             } > "$_EGRESS_RULES.src"
             ${pkgs.gawk}/bin/awk -f ${./scripts/egress-rules.awk} \
-              -v deny="''${EGRESS_DENY:-}" -v mode="$EGRESS_POLICY" -v builtin="$EGRESS_BUILTIN" -v endpoints=${lib.escapeShellArg egressEndpointHosts} \
+              -v deny="''${EGRESS_DENY:-}" -v mode="$EGRESS_POLICY" -v builtin="$EGRESS_BUILTIN" -v endpoints="$_EGRESS_EP_HOSTS" \
               -v allowout="$_EGRESS_ALLOWLIST_FILE" -v contractout="$_EGRESS_RULES" \
               -v B="$_C_B" -v D="$_C_D" -v R="$_C_R" -v G="$_C_G" -v Y="$_C_Y" -v Z="$_C_0" \
               "$_EGRESS_RULES.src"
             rm -f "$_EGRESS_RULES.src"
             # END egress-allowlist
+            # A closed endpoint takes its host out of the allowlist for
+            # everything else (github.com: Nix fetches, git over ssh). Say so
+            # where an allowlist entry covers that host, since the entry now
+            # does nothing for it.
+            if [ "$EGRESS_POLICY" = shadow ] || [ "$EGRESS_POLICY" = enforce ]; then
+              while IFS=$'\t' read -r _n _h; do
+                if ${pkgs.gawk}/bin/awk -v h="$_h" '
+                    { sub(/#.*/, ""); gsub(/[ \t\r]/, ""); sub(/:[0-9]+$/, ""); sub(/^\*\./, "") }
+                    $0 != "" && (h == $0 || substr(h, length(h) - length($0)) == "." $0) { f = 1; exit }
+                    END { exit !f }' "$_EGRESS_ALLOWLIST_FILE"; then
+                  echo "warning: EGRESS_ENDPOINTS: $_n: tunnel closed refuses every other connection to $_h (in enforce; shadow records them), which the allowlist grants (Nix fetches, git over ssh, …); \"tunnel\": \"open\" keeps them, bypassable" >&2
+                fi
+              done < <(${pkgs.jq}/bin/jq -r '.[] | select(.tunnel == "closed") | [.name, .host] | @tsv' <<< "$_EGRESS_USER_EPS")
+            fi
           ;; esac
 
           if [ "$EGRESS_POLICY" = "alert" ]; then
@@ -1190,14 +1329,26 @@
             # BEGIN egress-proxy-config
             _EGRESS_EPS=""
             ${egressEndpointJson}
+            # EGRESS_ENDPOINTS', normalised up front (_EGRESS_USER_EPS): no budget,
+            # and the tunnel as given — closed unless the user opened it.
+            _EGRESS_EP_USER="$(${pkgs.jq}/bin/jq -r 'map({prefix: ("/" + .name), upstream: .origin, header, allowedPaths, tunnel}
+                + (if .credential.env then {keyEnv: .credential.env} else {keyFile: .credential.file} end)
+                + (if .authScheme then {authScheme} else {} end) + (if .authUser then {authUser} else {} end) | tojson) | join(",")' <<< "''${_EGRESS_USER_EPS:-[]}")"
+            if [ -n "$_EGRESS_EP_USER" ]; then _EGRESS_EPS="$_EGRESS_EPS,$_EGRESS_EP_USER"; fi
             cat > "$_EGRESS_PROXY_CFG" <<EOF
 {"listen":"127.0.0.1:0","mode":"$_EGRESS_PROXY_MODE","allowlistFile":"$_EGRESS_ALLOWLIST_FILE","auditLog":"$EGRESS_AUDIT","portFile":"$_EGRESS_PORTFILE","usageFile":"$_EGRESS_USAGE_FILE","endpoints":[''${_EGRESS_EPS#,}]}
 EOF
             chmod 600 "$_EGRESS_PROXY_CFG"
             # END egress-proxy-config
+            # The hosts whose tunnel is closed, for the exit summary: a refused
+            # CONNECT there is the closed tunnel doing its job, not a host the
+            # allowlist lacks.
+            _EGRESS_CLOSED_HOSTS="$(${pkgs.jq}/bin/jq -c '[.endpoints[] | select(.tunnel == "closed") | .upstream | sub("^https?://"; "") | sub("[:/].*$"; "")] | unique' "$_EGRESS_PROXY_CFG")"
             EGRESS_UNIT="$_EGRESS_UNIT_NAME"
             _EGRESS_SETENV=()
             ${egressProxySetenv}
+            while IFS= read -r _v; do _EGRESS_SETENV+=("--setenv=$_v"); done \
+              < <(${pkgs.jq}/bin/jq -r '.[].credential.env // empty' <<< "$_EGRESS_USER_EPS")
             ${pkgs.systemd}/bin/systemd-run --user --unit="$EGRESS_UNIT" --collect "''${_UNIT_PROPS[@]}" "$(describe "egress proxy, EGRESS_POLICY=$EGRESS_POLICY")" \
               ''${_EGRESS_SETENV[@]+"''${_EGRESS_SETENV[@]}"} \
               -- ${egressProxy}/bin/egress-proxy -config "$_EGRESS_PROXY_CFG"
@@ -1424,6 +1575,32 @@ EOF
             echo "NO_PROXY=${lib.head (lib.splitString ":" egressGuestAddr)},localhost,127.0.0.1" >> "$INSTANCE_ENV"
             echo "no_proxy=${lib.head (lib.splitString ":" egressGuestAddr)},localhost,127.0.0.1" >> "$INSTANCE_ENV"
             ${egressGuestEnv}
+            ${lib.optionalString (agentName == "claude") ''
+            # api.anthropic.com's tunnel is closed by default (egressEndpoints):
+            # Claude Code then sends only the model API through the endpoint,
+            # and with its nonessential traffic off it tries the direct calls
+            # far less (microvm-policy#14). EXTRA_ENV, written below, can set
+            # it otherwise.
+            if [ "''${EGRESS_BUILTIN_TUNNEL:-closed}" = closed ]; then
+              echo "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" >> "$INSTANCE_ENV"
+            fi''}
+            # EGRESS_ENDPOINTS: each endpoint's URL on the proxy, and for those
+            # with git: true, a git config that sends the forge's URLs there —
+            # https, ssh:// and scp-like alike — so no repository needs
+            # changing. The guest's microvm-endpoints-git installs it where
+            # /etc/gitconfig includes it (modules/base.nix). Git never asks
+            # for a password there: a request outside the rules gets the
+            # proxy's 403, or in shadow the upstream's 401, and git should
+            # fail on it rather than prompt. The empty helper drops any
+            # other, and "quit" ends the credential lookup for that URL.
+            ${pkgs.jq}/bin/jq -r '.[] | "\(.var)=\(.url)"' <<< "$_EGRESS_USER_EPS" >> "$INSTANCE_ENV"
+            if [ "$(${pkgs.jq}/bin/jq '[.[] | select(.git)] | length' <<< "$_EGRESS_USER_EPS")" -gt 0 ]; then
+              ${pkgs.jq}/bin/jq -r '"# EGRESS_ENDPOINTS, git: true — this launch only; the proxy adds the credential.",
+                (.[] | select(.git) | "[url \"\(.url)/\"]",
+                  "\tinsteadOf = \(.upstream)/", "\tinsteadOf = ssh://git@\(.host)/", "\tinsteadOf = git@\(.host):",
+                  "[credential \"\(.url)/\"]", "\thelper =", "\thelper = \"!f() { echo quit=1; }; f\"")' \
+                <<< "$_EGRESS_USER_EPS" > "$INSTANCE_GUEST/gitconfig"
+            fi
             ;;
           *)
             ${apiKeyForwarding}
@@ -1818,6 +1995,7 @@ EOF
         _GUEST_HOLDS="env"
         if [ -d "$INSTANCE_GUEST/ca-certs" ]; then _GUEST_HOLDS="$_GUEST_HOLDS, CA certs"; fi
         if [ -f "$INSTANCE_GUEST/nix-db.sqlite" ]; then _GUEST_HOLDS="$_GUEST_HOLDS, nix DB snapshot"; fi
+        if [ -f "$INSTANCE_GUEST/gitconfig" ]; then _GUEST_HOLDS="$_GUEST_HOLDS, git config (EGRESS_ENDPOINTS)"; fi
         _row "guest share" ok "this launch only → /run/microvm, read-only to the guest"
         _cont "$_GUEST_HOLDS; removed when the launch ends"
         for _i in "''${!_SHARE_NAMES[@]}"; do
@@ -1882,6 +2060,20 @@ EOF
             else
               _row "credentials" "" "no API keys (OAuth passes through the proxy)"
             fi
+            # The built-in endpoints' tunnels (egressEndpoints.tunnel,
+            # EGRESS_BUILTIN_TUNNEL): closed keeps a token of the guest's own
+            # on the endpoint's paths and budget — in enforce. Shadow refuses
+            # nothing: it records the tunnel as would_deny and lets it through.
+            while IFS=$'\t' read -r _h _t; do
+              if [ "$_t" = closed ] && [ "$EGRESS_POLICY" = shadow ]; then
+                _hint "$_h: tunnel closed in enforce only — shadow records it (would_deny) and lets a token of the guest's own through"
+              elif [ "$_t" = closed ]; then
+                _cont "$_h: tunnel closed — the guest's own token reaches only the endpoint's paths"
+              else
+                _hint "$_h: tunnel open — a token of the guest's own reaches every path (EGRESS_BUILTIN_TUNNEL=closed)"
+              fi
+            done < <(${pkgs.jq}/bin/jq -r --argjson builtin ${lib.escapeShellArg (builtins.toJSON (map (ep: ep.prefix) flavorEndpoints))} \
+              '.endpoints[] | select(.prefix as $p | $builtin | index($p)) | [(.upstream | sub("^https://"; "")), .tunnel] | @tsv' "$_EGRESS_PROXY_CFG")
             if [ -n "''${API_BUDGET_REQUESTS:-}''${API_BUDGET_TOKENS:-}" ]; then
               _BUDGET_DESC=""
               [ -n "''${API_BUDGET_REQUESTS:-}" ] && _BUDGET_DESC="$API_BUDGET_REQUESTS requests"
@@ -1894,6 +2086,27 @@ EOF
             else
               _row "api budget" "" "none — the proxy records what the session spends"
               _hint "API_BUDGET_TOKENS / API_BUDGET_REQUESTS cap it"
+            fi
+            # EGRESS_ENDPOINTS, one row each: the credential by its name or
+            # key file, never its value. An open tunnel is the endpoint's way
+            # round: a credential of the guest's own reaches every path.
+            while IFS=$'\t' read -r _n _up _nr _rules _cred _tun _var _git; do
+              if [ "$_tun" = closed ] && [ "$EGRESS_POLICY" = shadow ]; then
+                _row endpoint ok "$_n → $_up, credential $_cred, tunnel closed in enforce (shadow records it)"
+              elif [ "$_tun" = closed ]; then
+                _row endpoint ok "$_n → $_up, credential $_cred, tunnel closed"
+              else
+                _row endpoint warn "$_n → $_up, credential $_cred, tunnel open (bypassable)"
+              fi
+              _cont "$_nr: $_rules"
+              _hint "$_var''${_git:+ · git: $_git}"
+            done < <(${pkgs.jq}/bin/jq -r --arg home "$HOME" '.[] | [.name, .upstream,
+                "\(.rules | length) rule\(if (.rules | length) == 1 then "" else "s" end)", (.rules | join(", ")),
+                ((if .credential.env then .credential.env else (.credential.file | if startswith($home + "/") then "~" + ltrimstr($home) else . end) end)
+                  + " (" + (if .header == "authorization" then .authScheme + (if .authUser then " " + .authUser else "" end) else .header end) + ")"),
+                .tunnel, .var, (if .git then "\(.upstream)/, ssh://git@\(.host)/, git@\(.host): go through it" else "" end)] | join("\t")' <<< "$_EGRESS_USER_EPS")
+            if [ "$EGRESS_POLICY" = shadow ] && [ "$_EGRESS_USER_EPS" != "[]" ]; then
+              _cont "shadow forwards every request, a closed tunnel's too, but adds an endpoint's credential only where its rules allow"
             fi ;;
           *)
             if [ -n "$_CONTRACT_KEYS" ]; then
@@ -1984,7 +2197,9 @@ EOF
             --argjson deny "$(_words "$_DENY_WORDS")" \
             --arg allowlist "$_EGRESS_ALLOWLIST_FILE" --arg allowlistSha256 "$_ALLOW_SHA" --arg auditLog "$EGRESS_AUDIT" \
             --arg usageFile "$EGRESS_USAGE" --arg budgetRequests "''${API_BUDGET_REQUESTS:-}" --arg budgetTokens "''${API_BUDGET_TOKENS:-}" \
-            --argjson endpoints ${lib.escapeShellArg (builtins.toJSON (map (ep: { inherit (ep) prefix upstream allowedPaths; usage = ep.usage or null; }) flavorEndpoints))} \
+            --argjson endpoints ${lib.escapeShellArg (builtins.toJSON (map (ep: { name = lib.removePrefix "/" ep.prefix; inherit (ep) prefix upstream allowedPaths; usage = ep.usage or null; inherit (ep) tunnel; builtin = true; }) flavorEndpoints))} \
+            --arg builtinTunnel "''${EGRESS_BUILTIN_TUNNEL:-}" \
+            --argjson userEndpoints "$(${pkgs.jq}/bin/jq -c 'map({name, prefix: ("/" + .name), upstream, allowedPaths: .rules, usage: null, tunnel, builtin: false, credential, git})' <<< "$_EGRESS_USER_EPS")" \
             --argjson keys "$(_words "$_CONTRACT_KEYS")" --argjson extraEnv "$(_words "$_CONTRACT_EXTRA")" \
             --arg direnv "''${DIRENV_ALLOW:-0}" \
             '{version: 1, id: $id, flavor: $flavor, booted: $booted,
@@ -1999,7 +2214,7 @@ EOF
                        usageFile: (if $usageFile == "" then null else $usageFile end),
                        apiBudget: (if $budgetRequests == "" and $budgetTokens == "" then null
                                    else {maxRequests: ($budgetRequests | tonumber? // null), maxTokens: ($budgetTokens | tonumber? // null)} end),
-                       endpoints: (if ($policy == "shadow" or $policy == "enforce") then $endpoints else [] end)},
+                       endpoints: (if ($policy == "shadow" or $policy == "enforce") then ($endpoints | map(if $builtinTunnel != "" then .tunnel = $builtinTunnel else . end)) + $userEndpoints else [] end)},
               env: {apiKeys: $keys, extraEnv: $extraEnv, devShellFromHost: ($direnv == "1")},
               ended: null}')"
           # Evidence the launch cannot give is a launch that should not run.
@@ -2209,10 +2424,24 @@ EOF
             _deny=$(grep -c '"decision":"deny"' "$EGRESS_AUDIT" 2>/dev/null) || _deny=0
             _would=$(grep -c '"decision":"would_deny"' "$EGRESS_AUDIT" 2>/dev/null) || _would=0
             _over=$(grep -c '"decision":"over_budget"' "$EGRESS_AUDIT" 2>/dev/null) || _over=0
+            # microvm-policy v0.8.0+: the host's own addresses, refused in both modes.
+            _hostlocal=$(grep -c '"decision":"host_local"' "$EGRESS_AUDIT" 2>/dev/null) || _hostlocal=0
             _over_s=""
             if [ "$_over" -gt 0 ]; then _over_s=", $_over over budget"; fi
+            if [ "$_hostlocal" -gt 0 ]; then _over_s="$_over_s, $_hostlocal to the host's own addresses (refused)"; fi
+            # Of the denied (would-deny in shadow), those to a closed tunnel's
+            # host: Claude Code's direct calls to api.anthropic.com, expected.
+            _closed=$(${pkgs.jq}/bin/jq -s --argjson h "$_EGRESS_CLOSED_HOSTS" \
+              '[.[] | select((.decision == "deny" or .decision == "would_deny") and .kind != "api" and ((.host // "") as $x | $h | index($x)))] | length' \
+              "$EGRESS_AUDIT" 2>/dev/null) || _closed=0
+            _closed_s=""
+            if [ "$_closed" -gt 0 ] && [ "$EGRESS_POLICY" = shadow ]; then
+              _closed_s=" ($_closed to a closed endpoint tunnel, which enforce would refuse)"
+            elif [ "$_closed" -gt 0 ]; then
+              _closed_s=" ($_closed to a closed endpoint tunnel, expected)"
+            fi
             echo
-            echo "egress ($EGRESS_POLICY): $_allow allowed, $_deny denied, $_would would-deny$_over_s"
+            echo "egress ($EGRESS_POLICY): $_allow allowed, $_deny denied, $_would would-deny$_closed_s$_over_s"
             # What the model API cost, per endpoint that saw any traffic.
             if [ -f "$EGRESS_USAGE" ]; then
               ${pkgs.jq}/bin/jq -r '.endpoints[] | select(.requests > 0 or .refused > 0)
@@ -2269,11 +2498,11 @@ EOF
             --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson status "$_VM_RC" \
             --argjson timedOut "$([ -e "$INSTANCE_DIR/timed-out" ] && echo true || echo false)" \
             --argjson allowed "''${_allow:-null}" --argjson denied "''${_deny:-null}" --argjson wouldDeny "''${_would:-null}" \
-            --argjson overBudget "''${_over:-null}" \
+            --argjson overBudget "''${_over:-null}" --argjson hostLocal "''${_hostlocal:-null}" \
             --rawfile apiUsage "$(if [ -n "$EGRESS_USAGE" ] && [ -f "$EGRESS_USAGE" ]; then echo "$EGRESS_USAGE"; else echo /dev/null; fi)" \
             --arg verdictOutcome "''${_VERDICT_OUTCOME:-}" --rawfile verdict "''${_VERDICT_FILE:-/dev/null}" \
             '.ended = {at: $at, exitStatus: $status, timedOut: $timedOut,
-                       egressDecisions: (if $allowed == null then null else {allow: $allowed, deny: $denied, wouldDeny: $wouldDeny, overBudget: $overBudget} end),
+                       egressDecisions: (if $allowed == null then null else {allow: $allowed, deny: $denied, wouldDeny: $wouldDeny, overBudget: $overBudget, hostLocal: $hostLocal} end),
                        apiUsage: (($apiUsage | fromjson? | .endpoints) // null),
                        egressVerdict: (if $verdictOutcome == "" then null
                                        else ($verdict | split("\n")) as $l

@@ -185,8 +185,9 @@ in
       readOnly = true;
       description = ''
         Guest mount point of the per-launch, read-only instance share: `env`
-        (what the launcher passes the guest), `ca-certs/` (EXTRA_CA_CERTS) and
-        `nix-db.sqlite` (the host's nix DB snapshot).
+        (what the launcher passes the guest), `ca-certs/` (EXTRA_CA_CERTS),
+        `nix-db.sqlite` (the host's nix DB snapshot) and `gitconfig`
+        (EGRESS_ENDPOINTS with git: true).
       '';
     };
     mountUnit = lib.mkOption {
@@ -629,6 +630,33 @@ COPYEOF
         mv "$COMBINED" "$SYSTEM_BUNDLE"
         chmod 0444 "$SYSTEM_BUNDLE"
         echo "microvm-ca-certs: injected $(echo "$CERTS" | wc -l) custom certificate file(s)"
+      '';
+    };
+
+    # EGRESS_ENDPOINTS with git: true: the launcher puts a gitconfig on the
+    # instance share whose url.<proxy>/<name>/.insteadOf sends the forge's
+    # https, ssh:// and scp-like URLs through the proxy's endpoint. Copied to
+    # /run, world-readable, rather than included from the share: the share is
+    # the agent's alone, and git dies on an include it may not read, so every
+    # other user's git would. A launch without one leaves the include pointing
+    # at nothing, which git ignores.
+    programs.git = {
+      enable = true;
+      config.include.path = "/run/microvm-gitconfig";
+    };
+    systemd.services.microvm-endpoints-git = {
+      description = "Install the git config for EGRESS_ENDPOINTS";
+      after = [ instance.mountUnit ];
+      before = [ "systemd-user-sessions.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if [ -f ${instance.dir}/gitconfig ]; then
+          install -m 0444 ${instance.dir}/gitconfig /run/microvm-gitconfig
+        fi
       '';
     };
 

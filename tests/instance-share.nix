@@ -77,6 +77,14 @@ let
       name = "every unit that reads the share is ordered after its mount (${lib.concatStringsSep ", " (lib.attrNames readers)})${lib.optionalString (unordered != { }) " — not: ${lib.concatStringsSep ", " (lib.attrNames unordered)}"}";
       ok = readers != { } && unordered == { };
     }
+    {
+      # EGRESS_ENDPOINTS with git: true. Copied off the share, which only the
+      # agent may read: git dies on an include it cannot read.
+      name = "the share's gitconfig is installed to /run/microvm-gitconfig before logins, and /etc/gitconfig includes it";
+      ok = lib.hasInfix "${instance.dir}/gitconfig /run/microvm-gitconfig" services.microvm-endpoints-git.script
+        && lib.elem "systemd-user-sessions.service" services.microvm-endpoints-git.before
+        && lib.hasInfix "path = \"/run/microvm-gitconfig\"" (config.environment.etc.gitconfig.text or "");
+    }
   ];
 
   # The built launcher with systemd and QEMU stubbed, and the shell that drives
