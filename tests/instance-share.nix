@@ -155,8 +155,8 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   else bad "QEMU is not pointed at $S"; grep -o 'chardev [^ ]*' $L/qemu.sh >&2 || true; fi
 
   outside=$(sed -n 's/^--socket-path=//p' $L/*.args | grep -v "^$D/" || true)
-  [ "$(sed -n 's/^--socket-path=//p' $L/*.args | wc -l)" = 3 ] && [ -z "$outside" ] \
-    && ok "all three virtiofsd sockets are in the instance dir" || bad "virtiofsd sockets outside it: $outside"
+  [ "$(sed -n 's/^--socket-path=//p' $L/*.args | wc -l)" = 4 ] && [ -z "$outside" ] \
+    && ok "all four daemon sockets (three virtiofsd, passt) are in the instance dir" || bad "daemon sockets outside it: $outside"
   if grep -qF -- "-qmp unix:$D/qmp.sock," $L/qemu.sh && ! grep -qE '(^|[ :])claude-vm\.sock' $L/qemu.sh; then
     ok "QEMU's QMP socket is the instance dir's qmp.sock, not a relative claude-vm.sock"
   else bad "QMP socket not rewritten: $(grep -o -- '-qmp [^ ]*' $L/qemu.sh)"; fi

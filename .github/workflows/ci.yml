@@ -28,6 +28,12 @@ jobs:
           # microvm-tools and systemstart are this project's earlier caches, read
           # until nix-gizmos has caught up.
           extraPullNames: microvm,microvm-tools,systemstart
+      # The NixOS VM tests run emulated, many times slower, when the runner
+      # has no usable /dev/kvm; say which, for reading their timings.
+      - name: Show whether the VM tests get KVM
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm: the VM tests run emulated"
+          nix config show system-features
       - run: nix flake check --impure
       - run: nix build --impure .#claude
       - run: nix build --impure .#gemini

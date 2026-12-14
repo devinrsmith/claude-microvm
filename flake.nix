@@ -78,6 +78,25 @@
       # launcher's env file.
       egressGuestAddr = "10.0.2.100:3128";
 
+      # The unsealed modes' network: passt, a userspace stack in a process of
+      # its own, in place of QEMU's slirp. Both map the guest's gateway to
+      # the host's loopback by default, slirp with no way to turn that off
+      # short of restrict=on; passt has --no-map-gw (passtNoHostLoopback),
+      # which the launcher adds unless HOST_LOOPBACK=1. The addresses are
+      # slirp's, so the guest sees the network it always has: 10.0.2.15/24,
+      # gateway 10.0.2.2, DNS 10.0.2.3, IPv6 in fec0::/64 by way of fec0::2.
+      # --dns-forward is what keeps DNS working on a host whose resolver
+      # listens on loopback (systemd-resolved's 127.0.0.53): only DNS to
+      # 10.0.2.3 goes to the host's resolver; the gateway itself is no
+      # longer the host. tests/passt-host-loopback.nix runs these with a
+      # real QEMU and passt.
+      passtArgs = [
+        "--address" "10.0.2.15" "--netmask" "24" "--gateway" "10.0.2.2"
+        "--address" "fec0::15" "--gateway" "fec0::2"
+        "--dns-forward" "10.0.2.3"
+      ];
+      passtNoHostLoopback = [ "--no-map-gw" ];
+
       # What MICROVM_NAMESPACE may be (see "Namespace" in the launcher). It
       # names systemd units and a directory, and a dash in a slice name is a
       # level of nesting, so: lowercase words of letters, digits and
@@ -279,6 +298,7 @@
         #       claude_microvm-<id>-agent-home.service  virtiofsd for agent home
         #       claude_microvm-<id>-guest.service       virtiofsd for the guest share
         #       claude_microvm-<id>-egress.service      EGRESS_POLICY=alert|shadow|enforce
+        #       claude_microvm-<id>-net.service         passt, the network: EGRESS_POLICY=open|monitor|alert
         #
         # Unit names are global to the user manager, so the slice does not
         # namespace them: the ID keeps them apart, and each unit's description
@@ -364,7 +384,7 @@
 
         # --- Egress policy (monitor / alert) ---
         # Passive observation of the guest's traffic via a QEMU filter-dump
-        # object on the slirp netdev. Neither mode blocks anything; the
+        # object on the netdev. Neither mode blocks anything; the
         # enforcing modes (shadow, enforce) arrive with the egress proxy —
         # see README "Egress policy". Validated up front so a typo cannot
         # launch an unobserved session the user believes is being watched.
@@ -398,6 +418,23 @@
             open|monitor) echo "warning: EGRESS_BUILTIN is only read by EGRESS_POLICY=alert|shadow|enforce — ignored" >&2 ;;
           esac
         fi
+        # HOST_LOOPBACK=1 gives the unsealed modes back the path slirp always
+        # had: the guest's gateway, 10.0.2.2 (fec0::2), is the host's loopback
+        # — for a registry cache or a model server listening there. Off by
+        # default. The sealed modes have no such path and ignore it.
+        HOST_LOOPBACK="''${HOST_LOOPBACK:-0}"
+        case "$HOST_LOOPBACK" in
+          0|1) ;;
+          *)
+            echo "error: HOST_LOOPBACK must be 0 or 1 (got '$HOST_LOOPBACK')" >&2
+            exit 1 ;;
+        esac
+        case "$EGRESS_POLICY" in
+          shadow|enforce)
+            if [ "$HOST_LOOPBACK" = 1 ]; then
+              echo "warning: HOST_LOOPBACK=1 is ignored under EGRESS_POLICY=$EGRESS_POLICY — the seal leaves no direct path to the host" >&2
+            fi ;;
+        esac
         # API_BUDGET_REQUESTS / API_BUDGET_TOKENS cap what the session may spend
         # on each model-API endpoint; the shadow/enforce proxy refuses past
         # them (403, audited over_budget). A spending limit asked for and not
@@ -689,6 +726,7 @@
         #       winsize.in  winsize.out          the terminal's size, for the guest (with a terminal)
         #       work.sock  agent-home.sock  guest.sock   the three virtiofsd
         #       egress.port  egress.json         EGRESS_POLICY=shadow|enforce
+        #       net.sock                         passt, the network: EGRESS_POLICY=open|monitor|alert
         #
         # The runtime dir rather than beside agent home: it is tmpfs, so the
         # env file's API keys never reach a disk, and if cleanup never runs (a
@@ -722,6 +760,9 @@
         AGENT_UNIT="$UNIT_STEM-agent-home"
         GUEST_SOCK="$_INSTANCE_PATH/guest.sock"
         GUEST_UNIT="$UNIT_STEM-guest"
+        # passt, in the unsealed modes only; NET_UNIT is set once it is started.
+        NET_SOCK="$_INSTANCE_PATH/net.sock"
+        NET_UNIT=""
         _SHARE_SOCK=() _SHARE_UNIT=()
         for _i in "''${!_SHARE_NAMES[@]}"; do
           _SHARE_SOCK+=("$_INSTANCE_PATH/share-''${_SHARE_NAMES[$_i]}.sock")
@@ -736,7 +777,7 @@
         # /run/user/<4-digit uid>. A runtime dir or namespace long enough to break it
         # would otherwise surface as QEMU or virtiofsd failing to bind, after
         # the daemons before it had started.
-        for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "''${_SHARE_SOCK[@]}"; do
+        for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "$NET_SOCK" "''${_SHARE_SOCK[@]}"; do
           if [ "''${#_s}" -gt 107 ]; then
             echo "error: socket path too long (''${#_s} bytes, the limit is 107): $_s" >&2
             echo "       it is under XDG_RUNTIME_DIR=$RUNTIME''${NAMESPACE:+ and MICROVM_NAMESPACE=$NAMESPACE}; a shorter one avoids this" >&2
@@ -788,6 +829,9 @@
           done
           if [ -n "$EGRESS_UNIT" ]; then
             ${pkgs.systemd}/bin/systemctl --user stop "$EGRESS_UNIT" 2>/dev/null || true
+          fi
+          if [ -n "$NET_UNIT" ]; then
+            ${pkgs.systemd}/bin/systemctl --user stop "$NET_UNIT" 2>/dev/null || true
           fi
           # The summary report is the artifact that persists; the raw capture
           # goes unless the user asked to keep it.
@@ -983,6 +1027,8 @@
         # the shadow/enforce proxy), and is null otherwise.
         _EGRESS_UNIT_NAME=""
         case "$EGRESS_POLICY" in alert|shadow|enforce) _EGRESS_UNIT_NAME="$UNIT_STEM-egress" ;; esac
+        _NET_UNIT_NAME="" _NET_SOCK_NAME=""
+        case "$EGRESS_POLICY" in open|monitor|alert) _NET_UNIT_NAME="$UNIT_STEM-net" _NET_SOCK_NAME="$NET_SOCK" ;; esac
         _SHARES_JSON="[]"
         for _i in "''${!_SHARE_NAMES[@]}"; do
           _SHARES_JSON="$(${pkgs.jq}/bin/jq -c \
@@ -1001,16 +1047,19 @@
           --arg qmp "$QMP_SOCK" --arg workSock "$SOCK" --arg agentHomeSock "$AGENT_SOCK" --arg guestSock "$GUEST_SOCK" \
           --arg scopeUnit "$_MICROVM_SCOPE" --arg slice "$SLICE" \
           --arg workUnit "$UNIT" --arg agentHomeUnit "$AGENT_UNIT" --arg guestUnit "$GUEST_UNIT" --arg egressUnit "$_EGRESS_UNIT_NAME" \
+          --arg netUnit "$_NET_UNIT_NAME" --arg netSock "$_NET_SOCK_NAME" \
           '{version: 1, pid: $pid, flavor: $flavor, name: $name, vmId: $vmId, id: $id, started: $started,
             work: $work, agentHome: $agentHome, agentHomeMode: $agentHomeMode, guest: $guest, guestMount: "/run/microvm",
             egressPolicy: $egressPolicy,
             shares: $shares,
             timeout: (if $timeout == 0 then null else {seconds: $timeout, graceSeconds: $timeoutGrace} end),
             namespace: (if $namespace == "" then null else $namespace end),
-            sockets: {qmp: $qmp, work: $workSock, agentHome: $agentHomeSock, guest: $guestSock},
+            sockets: ({qmp: $qmp, work: $workSock, agentHome: $agentHomeSock, guest: $guestSock}
+                      + (if $netSock == "" then {} else {net: $netSock} end)),
             slice: $slice,
             units: {scope: (if $scopeUnit == "" then null else $scopeUnit end), work: $workUnit, agentHome: $agentHomeUnit, guest: $guestUnit,
-                    egress: (if $egressUnit == "" then null else $egressUnit end)}}' \
+                    egress: (if $egressUnit == "" then null else $egressUnit end),
+                    net: (if $netUnit == "" then null else $netUnit end)}}' \
           > "$INSTANCE_DIR/instance.json.new"
         # Read-only, against accidental edits, and put in place whole, so a
         # tool never reads half of it. It describes the launch; the tools here
@@ -1028,6 +1077,19 @@
         # API keys in it; nothing reads them here any more.
         rm -rf "$AGENT_DIR/.microvm-env" "$AGENT_DIR/.microvm-ca-certs" "$AGENT_DIR/.microvm-nix-db.sqlite"
 
+        # Every mode rewrites the QEMU command line's netdev — the unsealed
+        # ones onto passt, the sealed ones into the seal — so the anchor must
+        # exist. If microvm.nix ever changes the emitted netdev text, fail
+        # loudly rather than silently launching unobserved, unsealed, or with
+        # the host's loopback open — an unnoticed policy failure is exactly
+        # the failure mode this feature exists to remove.
+        if ! grep -qF -- "-netdev 'user,id=usernet'" ${runner}/bin/microvm-run; then
+          echo "error: EGRESS_POLICY=$EGRESS_POLICY could not hook the QEMU command line:" >&2
+          echo "       the generated runner no longer contains \"-netdev 'user,id=usernet'\"." >&2
+          echo "       Report this as a bug." >&2
+          exit 1
+        fi
+
         # --- Egress setup (EGRESS_POLICY != open) ---
         if [ "$EGRESS_POLICY" != "open" ]; then
           # Host-only sibling of the agent dir, like the CRI image: $AGENT_DIR
@@ -1044,18 +1106,6 @@
           mkdir -p "$EGRESS_DIR"
           chmod 700 "$EGRESS_DIR"
           _EGRESS_STAMP="$(date +%Y%m%d-%H%M%S)-''${ID%%-*}"
-
-          # Every non-open mode rewrites the QEMU command line, so the anchor
-          # must exist. If microvm.nix ever changes the emitted netdev text,
-          # fail loudly rather than silently launching unobserved or (worse)
-          # unsealed — an unnoticed policy failure is exactly the failure
-          # mode this feature exists to remove.
-          if ! grep -qF -- "-netdev 'user,id=usernet'" ${runner}/bin/microvm-run; then
-            echo "error: EGRESS_POLICY=$EGRESS_POLICY could not hook the QEMU command line:" >&2
-            echo "       the generated runner no longer contains \"-netdev 'user,id=usernet'\"." >&2
-            echo "       Launch with EGRESS_POLICY=open, and report this as a bug." >&2
-            exit 1
-          fi
 
           case "$EGRESS_POLICY" in monitor|alert)
             EGRESS_PCAP="$EGRESS_DIR/session-$_EGRESS_STAMP.pcap"
@@ -1164,6 +1214,47 @@ EOF
             _EGRESS_PORT="''${_EGRESS_PORT##*:}"
           ;; esac
         fi
+
+        # --- Network (passt), EGRESS_POLICY=open|monitor|alert ---
+        # slirp, inside QEMU, maps the guest's gateway to the host's loopback
+        # and has no way to stop doing so short of restrict=on, which is the
+        # seal. So the unsealed modes run on passt instead, with --no-map-gw:
+        # 10.0.2.2 and fec0::2 are then no longer the host, and a service that
+        # listens only on the host's loopback is out of the guest's reach —
+        # held on the host side, where root in the guest cannot undo it. The
+        # sealed modes stay on slirp: restrict=on plus the guestfwd hole to
+        # the proxy, which passt has no equivalent of.
+        #
+        # The launcher starts passt, not QEMU: -netdev passt would have QEMU
+        # spawn it, and the child inherits QEMU's seccomp filter, whose
+        # default set alone (-sandbox on) kills passt (SIGSYS) when it sets up
+        # its own sandbox. As its own unit, like virtiofsd, it sandboxes itself
+        # (namespaces, seccomp; no capabilities, as your user), the cleanup
+        # trap stops it, and systemd does if the launch scope empties without
+        # it. --one-off ends it when QEMU closes the socket, so it does not
+        # outlive the VM even with nothing to stop it. QEMU connects to its
+        # socket with -netdev stream, which filter-dump attaches to as it did
+        # to slirp.
+        case "$EGRESS_POLICY" in open|monitor|alert)
+          NET_UNIT="$_NET_UNIT_NAME"
+          _PASST_HOST=(${lib.escapeShellArgs passtNoHostLoopback})
+          if [ "$HOST_LOOPBACK" = 1 ]; then _PASST_HOST=(); fi
+          ${pkgs.systemd}/bin/systemd-run --user --unit="$NET_UNIT" --collect "''${_UNIT_PROPS[@]}" "$(describe "passt, the network")" \
+            -- ${pkgs.passt}/bin/passt --foreground --quiet --one-off \
+              --socket-path="$NET_SOCK" \
+              ${lib.escapeShellArgs passtArgs} \
+              ''${_PASST_HOST[@]+"''${_PASST_HOST[@]}"}
+          for i in $(seq 1 50); do
+            [ -S "$NET_SOCK" ] && break
+            sleep 0.1
+          done
+          if [ ! -S "$NET_SOCK" ]; then
+            echo "error: passt, the network, did not come up — see:" >&2
+            echo "       journalctl --user -u $NET_UNIT" >&2
+            exit 1
+          fi
+          _NET_SOCK_ESC=$(printf '%s' "$NET_SOCK" | ${pkgs.gnused}/bin/sed -e 's/[\\&|]/\\&/g')
+        ;; esac
 
         # --- Agent settings seed ---
         ${if settingsFile != null then ''
@@ -1679,6 +1770,14 @@ EOF
             )
             ;;
         esac
+        # The unsealed modes' netdev becomes passt's socket (see "Network").
+        # After the capture's expression above, which sed applies first, so
+        # the filter-dump object stays attached to the netdev by its id.
+        if [ -n "$NET_UNIT" ]; then
+          _SED_ARGS+=(
+            -e "s|-netdev 'user,id=usernet'|-netdev 'stream,id=usernet,server=off,addr.type=unix,addr.path=$_NET_SOCK_ESC'|"
+          )
+        fi
 
         # --- Session contract (Phase 11): what this run can reach, printed
         # before boot so a surprise is visible while it is still cheap. Names
@@ -1763,6 +1862,15 @@ EOF
             _row egress ok "enforce — sealed; the proxy is the only way out, allowlist enforced"
             _cont "tools see only '403 from proxy' for a denied host"
             _hint "$(_tailf "$EGRESS_DIR/latest.audit.jsonl")" ;;
+        esac
+        case "$EGRESS_POLICY" in open|monitor|alert)
+          if [ "$HOST_LOOPBACK" = 1 ]; then
+            _row loopback bad "the host's: 10.0.2.2 and fec0::2 reach its 127.0.0.1 and ::1"
+            _hint "without HOST_LOOPBACK=1 they do not"
+          else
+            _row loopback ok "the host's is out of reach: 10.0.2.2 is not the host (passt)"
+            _hint "HOST_LOOPBACK=1 opens it, e.g. for a registry cache there"
+          fi ;;
         esac
         if [ -n "$_EGRESS_RULES" ] && [ -f "$_EGRESS_RULES" ]; then
           cat "$_EGRESS_RULES"
@@ -2334,6 +2442,15 @@ EOF
         microvm-stop = import ./tests/microvm-stop.nix {
           inherit pkgs lib;
           microvmStop = self.packages.${system}.microvm-stop;
+        };
+        net-backend = import ./tests/net-backend.nix {
+          inherit pkgs lib passtArgs passtNoHostLoopback;
+          runner = self.packages.${system}.claude;
+        };
+        passt-host-loopback = import ./tests/passt-host-loopback.nix {
+          inherit pkgs lib passtArgs passtNoHostLoopback;
+          qemu = self.nixosConfigurations."claude-${system}".config.microvm.qemu.package;
+          egressReport = self.packages.${system}.egress-report;
         };
         launch-scope = import ./tests/launch-scope.nix {
           inherit pkgs lib;

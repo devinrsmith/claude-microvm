@@ -750,7 +750,7 @@ The VM provides strong isolation from the host:
 - **Filesystem** — only `/work` and the home directory are shared read-write; everything else is VM-local and ephemeral
 - **Nix store** — the host's `/nix/store` is shared as the lowerdir of the guest's store overlay, exported `readonly=on` so the guest cannot write through it
 - **Processes** — completely isolated (separate kernel)
-- **Network** — QEMU user-mode NAT; the VM can reach the internet but can't bind host ports. Unless the mode is `enforce`, it **can reach services on the host's loopback**: directly in the unsealed modes, where slirp maps `10.0.2.2` to the host's `127.0.0.1`, and through the proxy in `shadow` (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
+- **Network** — user-mode NAT: [passt](https://passt.top) in the unsealed modes, QEMU's slirp in the sealed ones; the VM can reach the internet but can't bind host ports. Its gateway, `10.0.2.2`, is not the host: a service on the host's loopback is out of its reach, unless `HOST_LOOPBACK=1` opens that path again, or a sealed mode's proxy connects there from the host: `shadow` lets every `CONNECT` through, and `enforce` does when its allowlist names that address or a name that resolves to it (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
 
 Every launch prints a **session contract** before boot: project path and mount
 mode, agent home, the [guest share](#per-launch-instance-directory) and what
@@ -808,11 +808,14 @@ A few things worth knowing before pointing this at code you don't trust:
   server. It cannot protect a file that does not exist yet; the session
   contract states the guard's state either way.
 - **The guest reaches the host kernel through as little as possible.**
-  Networking is user-mode (slirp, inside the QEMU process): no tap, bridge,
-  vhost-net or vhost-vsock, so guest-built packets and their offload metadata
-  never enter the host's network stack, where guest-to-host bugs of that
-  class live. The price is that slirp, the virtio device models and the
-  9p store share run inside QEMU, as your user: QEMU runs under a seccomp filter
+  Networking is user-mode — passt in the unsealed modes, slirp (inside the
+  QEMU process) in the sealed ones: no tap, bridge, vhost-net or vhost-vsock,
+  so guest-built packets and their offload metadata never enter the host's
+  network stack, where guest-to-host bugs of that class live; passt, like
+  slirp, rebuilds each flow on ordinary sockets. passt runs as a process of
+  its own, as your user, in a sandbox of its own making (namespaces, seccomp,
+  no capabilities), and ends with the VM. The price is that slirp, the virtio
+  device models and the 9p store share run inside QEMU, as your user: QEMU runs under a seccomp filter
   (`-sandbox` with obsolete syscalls and scheduler control denied; not
   privilege changes, whose set includes the `setsid` the sealed netdev's
   per-connection socat needs) and its QMP socket sits in the launch's own instance directory,
@@ -902,13 +905,22 @@ The custom certificates are appended to the system CA bundle at boot, before the
 
 By default the VM has unrestricted outbound access (`EGRESS_POLICY=open`).
 
-> **The host's loopback is reachable unless the mode is `enforce`.**
-> QEMU's user-mode network maps the guest's gateway, `10.0.2.2`, to the
-> host's `127.0.0.1`. So in `open`, `monitor` and `alert` a service that
-> listens only on the host's loopback answers the guest directly: a dev
-> server, a database, a metrics endpoint, an admin UI without a password.
-> No allowlist applies to that path. The sealed modes close it
-> (`restrict=on`), and the guest checks the seal at boot (see
+> **The host's loopback is out of reach unless `HOST_LOOPBACK=1`, or the
+> mode is `shadow`.** User-mode networking usually maps the guest's
+> gateway, `10.0.2.2` (and `fec0::2`), to the host's `127.0.0.1` (and
+> `::1`), so that a service that listens only on the host's loopback — a dev
+> server, a database, a metrics endpoint, an admin UI without a password —
+> answers the guest, outside any allowlist. The unsealed modes (`open`,
+> `monitor`, `alert`) run on [passt](https://passt.top) with that mapping
+> off (`--no-map-gw`), held on the host side where root in the guest cannot
+> undo it; the guest keeps slirp's addresses (`10.0.2.15`, gateway
+> `10.0.2.2`, DNS `10.0.2.3`), and only DNS to `10.0.2.3` still goes to the
+> host's resolver, wherever it listens. `HOST_LOOPBACK=1` turns the mapping
+> back on, for a registry cache or a model server on the host's loopback
+> (see [Registry mirrors](#registry-mirrors)). Services the host offers on
+> other addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable,
+> as from any machine on the network. The sealed modes stay on slirp and
+> close it with `restrict=on`, and the guest checks the seal at boot (see
 > [Sealed modes](#sealed-modes-shadow-and-enforce)). The proxy is still a
 > way to the host, though: it connects from the host, so
 > `CONNECT 127.0.0.1:<port>` reaches the host's loopback. `shadow` lets
@@ -1214,13 +1226,14 @@ Rebuild with `make claude`.
 | `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) |
 | `ENABLE_CRI` | Comma-separated list of container runtimes to activate: `containerd`, `crun`, `crio`, `docker`, `podman` | (disabled) |
 | `CRI_STORAGE_SIZE` | Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support) | `30720` (30 GiB) |
-| `REGISTRY_MIRRORS` | Registry mirrors for the container runtimes, comma-separated `<registry>=http[s]://<host>[:<port>]`, e.g. `docker.io=http://10.0.2.2:5101`. Each runtime tries the mirror first and falls back to the registry. Ignored under `shadow`/`enforce` — see [Registry mirrors](#registry-mirrors) | (none) |
+| `REGISTRY_MIRRORS` | Registry mirrors for the container runtimes, comma-separated `<registry>=http[s]://<host>[:<port>]`, e.g. `docker.io=http://10.0.2.2:5101`. A mirror on the host's loopback needs `HOST_LOOPBACK=1`. Each runtime tries the mirror first and falls back to the registry. Ignored under `shadow`/`enforce` — see [Registry mirrors](#registry-mirrors) | (none) |
 | `VM_STORE_SIZE` | Cap on the writable Nix store disk in MiB. Sparse, and recreated on every launch, so it applies to every run. Minimum 1024; `0` is rejected — see [Leaving nothing on the host](#leaving-nothing-on-the-host) | `10240` (10 GiB) |
 | `ANTHROPIC_API_KEY` | API key for Claude Code (claude flavor) | — |
 | `GEMINI_API_KEY` | API key for Gemini CLI (gemini flavor) | — |
 | `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — |
 | `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) |
 | `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` |
+| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
 | `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) |
 | `EGRESS_ALLOWLIST` | Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce` | (none) |
 | `EGRESS_BUILTIN` | `0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy) | `1` |
@@ -1500,11 +1513,14 @@ kubectl get --raw /api 2>/dev/null || echo "no API server — use crictl for CRI
 #### Registry mirrors
 
 `REGISTRY_MIRRORS` points the runtimes at mirrors — typically pull-through
-caches on the host, which a guest reaches through the slirp gateway at
-`10.0.2.2`:
+caches on the host. A cache that listens on the host's loopback is reached
+through the gateway at `10.0.2.2`, which leads there only with
+`HOST_LOOPBACK=1` (see [Egress policy](#egress-policy)). One that listens
+on the host's LAN address needs that address in the mirror URL instead of
+`10.0.2.2`, and no setting:
 
 ```sh
-REGISTRY_MIRRORS="docker.io=http://10.0.2.2:5101,ghcr.io=http://10.0.2.2:5102" \
+HOST_LOOPBACK=1 REGISTRY_MIRRORS="docker.io=http://10.0.2.2:5101,ghcr.io=http://10.0.2.2:5102" \
   ENABLE_CRI=docker,podman make claude.run
 ```
 

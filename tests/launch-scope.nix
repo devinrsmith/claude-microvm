@@ -4,11 +4,11 @@
 # asks for a scope and binds its daemons to it. Whether that does anything is
 # up to systemd, so here it runs for real: a NixOS VM with a lingering user,
 # the built launcher started from a login session as it would be from a
-# terminal, real systemd-run, real virtiofsd. Only QEMU is replaced, by a
+# terminal, real systemd-run, real virtiofsd and passt. Only QEMU is replaced, by a
 # stand-in that stays up — as a VM would — until told to exit.
 #
 #   - the launcher and its "VM" run in the launch scope, which with the three
-#     virtiofsd units makes up the launch's own slice, nested in
+#     virtiofsd units and passt makes up the launch's own slice, nested in
 #     claude_microvm.slice; the units are bound to the scope, described, and
 #     tagged in the journal with the launch's ID;
 #   - stopping that slice stops the whole launch, and its cleanup runs;
@@ -119,7 +119,8 @@ pkgs.testers.runNixOSTest {
         return {line.split()[0] for line in out.splitlines() if line.strip()}
 
     def daemons(inst):
-        return [inst["units"][k] for k in ("work", "agentHome", "guest")]
+        # The three virtiofsd, and passt: EGRESS_POLICY is open here.
+        return [inst["units"][k] for k in ("work", "agentHome", "guest", "net")]
 
     def wait_stopped(unit):
         machine.wait_until_fails(user(f"is-active --quiet {unit}"), timeout=timedelta(seconds=60))

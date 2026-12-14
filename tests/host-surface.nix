@@ -3,10 +3,12 @@
 # is given, and those come from microvm.nix defaults that can change under a
 # lock bump without anyone touching this repo.
 #
-# The network stays user-mode (slirp, inside the QEMU process): no tap,
-# bridge, vhost-net, vhost-vdpa or vhost-vsock, all of which hand
-# guest-controlled packets and their offload metadata to the host kernel's
-# network stack. vhost-user-fs is expected: virtiofsd is a sandboxed
+# The network stays user-mode: no tap, bridge, vhost-net, vhost-vdpa or
+# vhost-vsock, all of which hand guest-controlled packets and their offload
+# metadata to the host kernel's network stack. The runner's netdev is slirp
+# (inside the QEMU process); the launcher keeps it for the sealed modes and
+# points the unsealed ones at passt, a userspace stack in a sandboxed process
+# of its own, over -netdev stream (tests/net-backend.nix pins that rewrite). vhost-user-fs is expected: virtiofsd is a sandboxed
 # userspace daemon, not a kernel driver.
 #
 # QMP stays a unix socket, once: the launcher moves it into the launch's
