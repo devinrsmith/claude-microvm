@@ -439,6 +439,7 @@ project and writable from each guest:
 | `/run/microvm/env` | the values the launcher passes in — API keys, `EXTRA_ENV`, `ENABLE_CRI`, the egress settings — sourced by the agent's shell and read as data by the guest's services |
 | `/run/microvm/ca-certs/` | `EXTRA_CA_CERTS` |
 | `/run/microvm/nix-db.sqlite` | the snapshot of the host's Nix database the guest imports at boot |
+| `/run/microvm/gitconfig` | `EGRESS_ENDPOINTS` with `git: true`: the URL rewrites, installed to `/run/microvm-gitconfig`, which `/etc/gitconfig` includes |
 | `/run/microvm/context/` | `MICROVM_CONTEXT`, when given: data for this launch alone — see [Per-launch context](#per-launch-context) |
 
 Its virtiofsd runs with `--readonly`, so nothing in the guest — root included —
@@ -562,9 +563,9 @@ It is written just before the VM boots and completed when the launch ends:
 | `workspace` | `dir`, `mode` (`passthrough`/`ephemeral`), `guard` |
 | `agentHome` | `dir`, `mode` (`persistent`/`ephemeral`) |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
-| `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the model `endpoints` the proxy serves, with their path grants and `usage` (the token parser, or null) (sealed modes); `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
+| `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
 | `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost` (`DIRENV_ALLOW=1`) |
-| `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget` counts from the audit log; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
+| `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget`/`hostLocal` counts from the audit log; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
 
 A record whose `ended` is still `null` after the launcher has gone is one whose
 launcher was killed. A record already at the path is removed when the launcher
@@ -811,7 +812,7 @@ The VM provides strong isolation from the host:
 - **Filesystem** — only `/work` and the home directory are shared read-write; everything else is VM-local and ephemeral
 - **Nix store** — the host's `/nix/store` is shared as the lowerdir of the guest's store overlay, exported `readonly=on` so the guest cannot write through it
 - **Processes** — completely isolated (separate kernel)
-- **Network** — user-mode NAT: [passt](https://passt.top) in the unsealed modes, QEMU's slirp in the sealed ones; the VM can reach the internet but can't bind host ports. Its gateway, `10.0.2.2`, is not the host: a service on the host's loopback is out of its reach, unless `HOST_LOOPBACK=1` opens that path again, or a sealed mode's proxy connects there from the host: `shadow` lets every `CONNECT` through, and `enforce` does when its allowlist names that address or a name that resolves to it (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
+- **Network** — user-mode NAT: [passt](https://passt.top) in the unsealed modes, QEMU's slirp in the sealed ones; the VM can reach the internet but can't bind host ports. Its gateway, `10.0.2.2`, is not the host: a service on the host's loopback is out of its reach, unless `HOST_LOOPBACK=1` opens that path again in the unsealed modes. In the sealed modes neither the network nor the proxy leads there (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
 
 Every launch prints a **session contract** before boot: project path and mount
 mode, agent home, the [guest share](#per-launch-instance-directory) and what
@@ -966,29 +967,25 @@ The custom certificates are appended to the system CA bundle at boot, before the
 
 By default the VM has unrestricted outbound access (`EGRESS_POLICY=open`).
 
-> **The host's loopback is out of reach unless `HOST_LOOPBACK=1`, or the
-> mode is `shadow`.** User-mode networking usually maps the guest's
-> gateway, `10.0.2.2` (and `fec0::2`), to the host's `127.0.0.1` (and
-> `::1`), so that a service that listens only on the host's loopback — a dev
-> server, a database, a metrics endpoint, an admin UI without a password —
-> answers the guest, outside any allowlist. The unsealed modes (`open`,
-> `monitor`, `alert`) run on [passt](https://passt.top) with that mapping
-> off (`--no-map-gw`), held on the host side where root in the guest cannot
-> undo it; the guest keeps slirp's addresses (`10.0.2.15`, gateway
-> `10.0.2.2`, DNS `10.0.2.3`), and only DNS to `10.0.2.3` still goes to the
-> host's resolver, wherever it listens. `HOST_LOOPBACK=1` turns the mapping
-> back on, for a registry cache or a model server on the host's loopback
-> (see [Registry mirrors](#registry-mirrors)). Services the host offers on
-> other addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable,
-> as from any machine on the network. The sealed modes stay on slirp and
-> close it with `restrict=on`, and the guest checks the seal at boot (see
-> [Sealed modes](#sealed-modes-shadow-and-enforce)). The proxy is still a
-> way to the host, though: it connects from the host, so
-> `CONNECT 127.0.0.1:<port>` reaches the host's loopback. `shadow` lets
-> every `CONNECT` through and only records `would_deny`; `enforce` refuses
-> it unless the allowlist names that address, or a name that resolves to
-> it. Use `enforce` when anything on the host's loopback must stay out of
-> the agent's reach.
+> **The host's loopback is out of reach unless `HOST_LOOPBACK=1`.**
+> User-mode networking usually maps the guest's gateway, `10.0.2.2` (and
+> `fec0::2`), to the host's `127.0.0.1` (and `::1`), so that a service that
+> listens only on the host's loopback — a dev server, a database, a metrics
+> endpoint, an admin UI without a password — answers the guest, outside any
+> allowlist. The unsealed modes (`open`, `monitor`, `alert`) run on
+> [passt](https://passt.top) with that mapping off (`--no-map-gw`), held on
+> the host side where root in the guest cannot undo it; the guest keeps
+> slirp's addresses (`10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`), and
+> only DNS to `10.0.2.3` still goes to the host's resolver, wherever it
+> listens. `HOST_LOOPBACK=1` turns the mapping back on, for a registry cache
+> or a model server on the host's loopback (see
+> [Registry mirrors](#registry-mirrors)). Services the host offers on other
+> addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable, as from
+> any machine on the network. The sealed modes stay on slirp and close it
+> with `restrict=on`, and the guest checks the seal at boot (see
+> [Sealed modes](#sealed-modes-shadow-and-enforce)); their proxy, which
+> connects from the host, never connects to the host's own addresses, in
+> either mode (`host_local`).
 
 Two observe-only modes record what the guest talks to, without blocking anything:
 
@@ -1062,7 +1059,15 @@ domain is a line in a log and in the session-end report, nothing more.
 
 One caveat on the observe modes: attribution is DNS- and SNI-based, so
 traffic to a hardcoded IP (or with an encrypted ClientHello) appears as
-`ip:port` under "no observed hostname" rather than by name.
+`ip:port` under "no observed hostname" rather than by name. A TCP connection
+or a UDP flow (DNS and DHCP aside) to the gateway, `10.0.2.2` or `[fec0::2]`,
+is always listed there and marked as the gateway: it reaches the host's
+loopback only with `HOST_LOOPBACK=1`, and the report shows what the guest
+tried either way. A DNS query counts under the domains queried, and ICMP is
+not captured. IPv6 link-local and multicast traffic, DHCPv6 among it, is left
+out, as are IPv4 multicast and broadcast; IPv4 link-local
+(`169.254.0.0/16`, the cloud metadata service among it) is listed like any
+other address.
 
 #### Sealed modes: shadow and enforce
 
@@ -1090,14 +1095,26 @@ The guest gets `HTTP(S)_PROXY` pointing at it, and:
   exfiltration channel via its upload endpoints). Claude gets exactly
   `/v1/messages` and `/v1/messages/count_tokens`, not the batches API below
   them, which stores results for later retrieval. `enforce` refuses other
-  paths; `shadow` forwards them and records `would_deny` — except that with
+  paths; `shadow` forwards them without the host's key (so they typically
+  fail upstream, 401) and records `would_deny` — except that with
   `API_BUDGET_TOKENS` set, a path whose spend the proxy cannot read (a
   batch) is refused `over_budget` in both modes (see
-  [API budget](#api-budget)). The grant binds the host's key, not every
-  token: Claude's allowlist has `anthropic.com` for its other calls (feature
-  flags, telemetry, mcp-proxy), so a client holding its own token, as under
-  OAuth login, can still reach any API path through a `CONNECT` tunnel —
-  outside the grant and outside the budget.
+  [API budget](#api-budget)).
+- **In `enforce`, a token of the guest's own stays on the grant too.** Under
+  OAuth login the client holds its own token, and a `CONNECT` tunnel to
+  `api.anthropic.com` would take it to every API path, outside the grant and
+  the budget. Claude's endpoint closes that tunnel by default: Claude Code
+  sends the model API through the endpoint, and works with its direct calls to
+  `api.anthropic.com` refused (prompts, tools, `/status`, `/usage`; the OAuth
+  refresh goes to `platform.claude.com`). The launcher turns Claude Code's
+  nonessential traffic off with it (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+  which `EXTRA_ENV` can override), and the exit summary counts the refusals as
+  expected. `EGRESS_BUILTIN_TUNNEL=open` opens the tunnel again, e.g. for
+  claude.ai connectors (untested). Gemini's and Codex's hosts are not measured
+  yet and stay open. `shadow` gives no such guarantee: it refuses nothing, so
+  it lets a closed tunnel through (recording `would_deny`), and with no host
+  key an off-grant request to the endpoint carries the guest's token upstream
+  (recorded `would_deny` too).
 - **Everything else is an opaque `CONNECT` tunnel**, never decrypted,
   checked against the same tiered allowlist as `alert` — with one addition:
   an entry may grant a port, e.g. `github.com:22` for git over SSH (ssh is
@@ -1130,6 +1147,66 @@ automatically via the
 host's own proxy environment. Claude Code's WebSearch and WebFetch tools
 execute server-side on Anthropic's infrastructure, so they appear here only as
 traffic to `api.anthropic.com`.
+
+#### User-defined endpoints: `EGRESS_ENDPOINTS`
+
+The proxy can hold other credentials the way it holds the model API keys: a
+forge token, a registry's, an internal API's. `EGRESS_ENDPOINTS=<file>` names
+a JSON list of endpoints. Each credential stays on the host; the guest reaches
+the endpoint at `EGRESS_ENDPOINT_<NAME>_URL`
+(`http://10.0.2.100:3128/<name>`, the name upper-cased, `-` as `_`), and the
+proxy adds the credential upstream. Sealed modes only: outside `shadow` and
+`enforce` the launch is refused.
+
+```json
+[ { "name": "forge",
+    "upstream": "https://forgejo.example",
+    "credential": { "env": "FORGE_TOKEN" },
+    "auth": { "scheme": "basic", "user": "agent-bot" },
+    "rules": [ "GET /team/app.git/info/refs",
+               "POST /team/app.git/git-upload-pack$",
+               "POST /team/app.git/git-receive-pack$" ],
+    "git": true } ]
+```
+
+| field | |
+|---|---|
+| `name` | `[a-z][a-z0-9-]*`, unique, not `anthropic`, `gemini` or `openai`; the endpoint is `/<name>` on the proxy |
+| `upstream` | `https://<host>[:<port>][/<base path>]`, no trailing slash. A base path is part of the guest's URL, and the rules are relative to it |
+| `credential` | `{"env": "NAME"}`, a variable in the launcher's environment, passed to the proxy by name; or `{"file": "/abs/path"}`, a key file (`{"value": …, "expires_at": …}`) the proxy re-reads on every request, so a refresher can rotate it. Required |
+| `auth` | how the credential goes in `Authorization`: `{"scheme": "bearer"}` (the default), `{"scheme": "basic", "user": …}` (git over HTTPS: `x-access-token` on GitHub, the account name on Forgejo), `{"scheme": "token"}` (the Gitea/Forgejo API) |
+| `header` | instead of `auth`: a header of its own that carries the credential as it is, e.g. `private-token` |
+| `rules` | what the endpoint admits, in microvm-policy's [rule syntax](https://github.com/nix-gizmos/microvm-policy#endpoint-rules-allowedpaths): `[METHOD ]/path[$]`, `*` for one path segment, matched case-sensitively against the path as sent. Anything else gets 403 |
+| `tunnel` | `closed` (the default) refuses `CONNECT` to the upstream's exact host on every port, allowlisted or not, so no credential of the guest's own can get round the rules — in `enforce`; `shadow` records such a `CONNECT` as `would_deny` and lets it through. `open` leaves the host to the allowlist, for a host that is needed otherwise too (`github.com` for Nix fetches); the contract shows it as bypassable. The launcher warns when a `closed` endpoint's host is on the allowlist, since that entry then does nothing for it |
+| `git` | `true` writes a git config for this launch, system-wide in the guest, that sends `https://<host>/`, `ssh://git@<host>/` and `git@<host>:` URLs to the endpoint, so clones and remotes need no change |
+
+The file is checked before boot: types, names, URL forms, rules, and that
+each credential is there on the host (a set variable, a readable file). The
+session contract shows each endpoint (upstream, rules, the credential's name,
+the tunnel), and so does the [launch record](#launch-record). `API_BUDGET_*`
+caps the model endpoints only. In `shadow` the proxy forwards everything, but
+adds an endpoint's credential only where its rules allow.
+
+Rules for git over HTTPS on a forge:
+
+- **Read-only, one repository:** `"GET /team/app.git/info/refs"`,
+  `"POST /team/app.git/git-upload-pack$"`.
+- **Push to one repository:** add `"POST /team/app.git/git-receive-pack$"`
+  (the example above).
+- **An owner's repositories:** `*` for the repository —
+  `"GET /team/*/info/refs"`, `"POST /team/*/git-upload-pack$"`, … — or
+  `/*/*/…` for every repository on the host.
+- **A pull request on Forgejo without the API:** with the push rule,
+  `git push origin HEAD:refs/for/main -o title="…" -o description="…"` opens
+  one (AGit).
+
+Rules match the path as git sends it: `/team/app.git/…` and `/team/app/…` are
+different paths, so write the rules in the form your remotes use. Git never
+prompts for a password on an endpoint: a request outside the rules fails.
+
+The rules decide which repositories, and read or write. Which refs a push may
+update is the forge's to decide: protect the default branch and tags, and use a
+bot account with a token scoped to its repositories.
 
 #### API budget
 
@@ -1302,6 +1379,8 @@ Rebuild with `make claude`.
 | `EGRESS_DENY` | Allowlist domains to remove for `alert`/`shadow`/`enforce`, comma-separated: drops each entry that is a listed domain or below one, after all additions. Cannot narrow a broader entry (warns instead) | (none) |
 | `API_BUDGET_REQUESTS` | Requests the session may send to each model endpoint in `shadow`/`enforce`; past it the proxy refuses them (403). See [API budget](#api-budget) | (none) |
 | `API_BUDGET_TOKENS` | Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget) | (none) |
+| `EGRESS_ENDPOINTS` | JSON file of user-defined credentialed endpoints for `shadow`/`enforce` — a forge, a registry, an internal API: the credential stays with the proxy on the host, the guest gets `EGRESS_ENDPOINT_<NAME>_URL`, and `git: true` routes the forge's git URLs there. Refused in the other modes. See [User-defined endpoints](#user-defined-endpoints-egress_endpoints) | (none) |
+| `EGRESS_BUILTIN_TUNNEL` | `open` or `closed`: the `CONNECT` tunnel to the built-in model endpoints' hosts in `shadow`/`enforce`. Closed, a token of the guest's own reaches only the endpoint's paths and budget in `enforce` (`shadow` records the tunnel and lets it through). Unset, Claude's (`api.anthropic.com`) is closed and Gemini's and Codex's are open; `open` restores the tunnel, e.g. for claude.ai connectors. See [Sealed modes](#sealed-modes-shadow-and-enforce) | (per endpoint) |
 | `EGRESS_KEEP_PCAP` | Set to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
 | `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` |
 | `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) |

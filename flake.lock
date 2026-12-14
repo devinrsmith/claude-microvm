@@ -109,16 +109,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1794771996,
-        "narHash": "sha256-XayWcBTsmX4NNHQALsa5Ed0vuOeeg1Rodh3L2DWOOcU=",
+        "lastModified": 1797285439,
+        "narHash": "sha256-sNlF40YyH19w2dDa3XIQZaUnzeG+TI+Vee0vN96WjWc=",
         "owner": "nix-gizmos",
         "repo": "microvm-policy",
-        "rev": "e73df13beb792f966cf43ed366e58bd591add46a",
+        "rev": "0c9c8a62da52f63c9528ff1bbd84e758d42332d0",
         "type": "github"
       },
       "original": {
         "owner": "nix-gizmos",
-        "ref": "v0.7.0",
+        "ref": "v0.8.1",
         "repo": "microvm-policy",
         "type": "github"
       }

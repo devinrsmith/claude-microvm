@@ -19,7 +19,8 @@
 #              watcher's stop that long before it becomes a session of its own;
 #              SETSID_STUBBORN=1 makes the stop one whose descendant takes a
 #              second to end once told to (SETSID_STUBBORN=ignore: one that
-#              ignores TERM, and ends only when killed).
+#              ignores TERM, and ends only when killed); once that is under
+#              way, its process group is in stop-running.
 { pkgs, runner }:
 
 rec {
@@ -92,6 +93,8 @@ rec {
   (
     exec 3<> "$STUBS/never"
     if [ "''${SETSID_STUBBORN:-}" = ignore ]; then trap "" TERM; else trap 'sleep 1; exit 0' TERM; fi
+    # under way, in a session of its own: its group, for a test to wait for
+    echo $$ > "$LOG/stop-running"
     # bounded, so that a launcher that fails to kill it leaves nothing for long
     for _ in $(seq 300); do read -t 0.1 -u 3 || true; done
   ) &

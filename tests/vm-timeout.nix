@@ -8,6 +8,8 @@
 #     up;
 #   - one that obeys it ends the launch at once, whatever the grace, and
 #     nothing the watcher started outlives the launcher;
+#   - nor on a hangup while the watcher's stop runs, whether it reaches the
+#     launcher alone or its whole process group;
 #   - a VM that ends on its own first exits as it did, with nothing sent over
 #     QMP, and promptly: the watcher does not outlive it;
 #   - the limit holds with the launcher killed outright;
@@ -129,6 +131,44 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
   [ $((SECONDS - t0)) -lt 12 ] \
     && ok "the launcher still returns promptly then" \
     || bad "the launcher took $((SECONDS - t0))s with a stop's descendant that ignores TERM"
+
+  # --- a hangup ---------------------------------------------------------------------
+  # The terminal hangs up while the watcher's stop is under way (one whose
+  # descendant ignores TERM, as above). The stop is a session of its own, so
+  # the hangup does not reach it, and it has the caller's descriptors: when
+  # the launcher has returned, the caller's lock must be free and nothing of
+  # the stop left (a zombie aside, which holds nothing). The launcher runs in
+  # a process group of its own, as a terminal's job does; HUP goes to the
+  # launcher alone, or to its whole group, as from a terminal that hangs up.
+  live_in_group () { awk -v g="$1" '{ sub(/.*\) /, ""); if ($3 == g && $1 != "Z") f = 1 } END { exit !f }' /proc/[0-9]*/stat 2>/dev/null; }
+  hangup () { # name, then launcher|group
+    export LOG=$TMPDIR/$1; mkdir -p $LOG $TMPDIR/cwd
+    (
+      exec 9>$LOG.callerlock; flock -n 9
+      rc=0; (cd $TMPDIR/cwd && exec env VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$LOG.release SETSID_STUBBORN=ignore setsid ${harness.launcher}/bin/microvm-run) </dev/null >$LOG/out 2>&1 || rc=$?
+      exec 9>&-
+      echo $rc > $LOG/rc
+      if flock -n $LOG.callerlock true; then echo free; else echo held; fi > $LOG/callerlock
+      if live_in_group "$(cat $LOG/stop-running 2>/dev/null)"; then echo left; else echo gone; fi > $LOG/stop
+    ) &
+    for _ in $(seq 1 100); do [ -s $LOG/stop-running ] && break; sleep 0.1; done
+    pid=$(jq -r .pid $LOG/instance.json 2>/dev/null) || true
+    if [ "$2" = group ]; then kill -HUP -- "-$pid" || true; else kill -HUP "$pid" || true; fi
+    touch $LOG.release   # the stub QEMU, should the hangup not have ended it
+    wait
+  }
+  for whom in launcher group; do
+    t0=$SECONDS
+    hangup hup-$whom $whom
+    L=$TMPDIR/hup-$whom
+    if [ ! -s $L/stop-running ]; then bad "hangup to the $whom: the watcher's stop never ran"; cat $L/out >&2
+    elif [ "$(cat $L/callerlock)" = free ] && [ "$(cat $L/stop)" = gone ]; then
+      ok "a hangup to the $whom while the watcher's stop runs: once the launcher has returned, the caller's lock is free and the stop gone"
+    else bad "hangup to the $whom: when the launcher returned, the caller's lock was $(cat $L/callerlock), the stop $(cat $L/stop) (rc $(cat $L/rc))"; cat $L/out >&2; fi
+    [ $((SECONDS - t0)) -lt 12 ] \
+      && ok "...within the bound" \
+      || bad "hangup to the $whom: the launcher took $((SECONDS - t0))s"
+  done
 
   # --- the VM ends first ----------------------------------------------------------
   ( sleep 2; touch $TMPDIR/release ) &
