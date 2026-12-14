@@ -798,7 +798,10 @@ prompt.md  task.json
   FIFO, a socket, a device — stops the launch before anything starts. A
   launch without its context is not the launch that was asked for. (A symlink
   would also mean something else in the guest, which resolves it against its
-  own filesystem.) The path itself may be a symlink; it is resolved.
+  own filesystem.) The path itself may be a symlink; it is resolved. The same
+  is judged again on the copy, which only the launcher writes, just before the
+  guest share is exported, so a path that changes while the launch starts is
+  refused too, not handed over as it then was.
 - **Not the launcher's own state.** The context may not be, contain or lie in
   what the launcher keeps: the runtime roots (every running launch's env file,
   API keys included), the data directory (every agent home, sign-ins included),

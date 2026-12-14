@@ -535,6 +535,46 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   grep -qF 'takes 34 MiB; the limit is 32 MiB (MICROVM_CONTEXT_MAX)' $TMPDIR/ctxhuge/out && [ "$(cat $TMPDIR/ctxhuge/rc)" != 0 ] \
     && ok "...by default 32 MiB" || { bad "no default limit of 32 MiB"; cat $TMPDIR/ctxhuge/out >&2; }
   rm -rf $TMPDIR/ctx-huge
+
+  # What is judged is the copy, not only the source at the start: a launch can wait
+  # (a prompt, the nix DB backup) between the two. A cp shim on PATH changes the
+  # source just before the real cp runs, as an edit at that moment would.
+  mkdir -p $TMPDIR/shim
+  cat > $TMPDIR/shim/cp <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  [ -z "''${SWAP_ENTRY:-}" ] || { rm -f "$SWAP_ENTRY"; ln -s /etc/passwd "$SWAP_ENTRY"; }
+  ${pkgs.coreutils}/bin/cp "$@"
+  rc=$?
+  # ...or leaves what it copied without the owner's read bit, as a copy of a file
+  # of another user's with mode 0004 does.
+  for d; do :; done
+  if [ -n "''${CRIPPLE_COPY:-}" ] && [ "''${d%/guest/context/}" != "$d" ]; then
+    find "$d" -type f -exec chmod 004 {} +
+    find "$d" -depth -mindepth 1 -type d -exec chmod 001 {} +
+  fi
+  exit $rc
+  EOF
+  chmod +x $TMPDIR/shim/cp
+  mkdir -p $TMPDIR/ctx-race; echo 'review the parser' > $TMPDIR/ctx-race/prompt.md
+  for case in "dir:$TMPDIR/ctx-race:$TMPDIR/ctx-race/prompt.md" "file:$TMPDIR/ctx-race/prompt.md:$TMPDIR/ctx-race/prompt.md"; do
+    IFS=: read -r kind p entry <<< "$case"
+    launch ctxrace MICROVM_CONTEXT=$p SWAP_ENTRY=$entry PATH=$TMPDIR/shim:$PATH
+    # (The work and agent-home daemons are already up by the copy; the guest share's is not.)
+    if [ "$(cat $TMPDIR/ctxrace/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxrace/out \
+       && [ ! -e $TMPDIR/ctxrace/started ] && [ -z "$(find $TMPDIR/ctxrace -name '*-guest.args')" ] && gone \
+       && ! grep -rqF 'root:' $TMPDIR/ctxrace/boot 2>/dev/null; then
+      ok "a $kind context whose entry became a symlink after the check is refused from the copy, before the guest share is served"
+    else bad "a $kind context swapped for a symlink was not refused: rc $(cat $TMPDIR/ctxrace/rc)"; cat $TMPDIR/ctxrace/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxrace; rm -rf $TMPDIR/ctxrace
+    chmod -R u+w $TMPDIR/ctx-race; rm -f $TMPDIR/ctx-race/prompt.md
+    echo 'review the parser' > $TMPDIR/ctx-race/prompt.md   # (the swap replaced it)
+  done
+  mkdir -p $TMPDIR/ctx-modes/sub; echo one > $TMPDIR/ctx-modes/a.txt; echo two > $TMPDIR/ctx-modes/sub/b.txt
+  launch ctxmodes MICROVM_CONTEXT=$TMPDIR/ctx-modes CRIPPLE_COPY=1 PATH=$TMPDIR/shim:$PATH
+  if [ "$(cat $TMPDIR/ctxmodes/rc)" = 0 ] && [ "$(cat $TMPDIR/ctxmodes/boot/context/sub/b.txt 2>/dev/null)" = two ] \
+     && [ "$(stat -c %a $TMPDIR/ctxmodes/boot/context/a.txt)" = 1400 ] && [ "$(stat -c %a $TMPDIR/ctxmodes/boot/context/sub)" = 1500 ]; then
+    ok "a copy that came out without the owner's read bit is readable, and read-only, on the share"
+  else bad "an unreadable copy reached the share"; cat $TMPDIR/ctxmodes/out >&2; ls -lR $TMPDIR/ctxmodes/boot/context >&2; fi
   for v in 0 abc -1; do
     launch ctxmax MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=$v
     if [ "$(cat $TMPDIR/ctxmax/rc)" != 0 ] && grep -qF 'MICROVM_CONTEXT_MAX must be an integer of at least 1' $TMPDIR/ctxmax/out; then :

@@ -1903,12 +1903,34 @@ EOF
         # path, so what the guest reads is what was there at launch, and
         # stays this launch's alone while it runs; it goes with the instance
         # dir. The runtime dir is tmpfs, so it costs the host memory.
+        #
+        # The top's checks are of the source, and the source may change while
+        # the launch waits (a prompt, the nix DB backup): what reaches the
+        # guest is what is judged, on the copy, which only the launcher writes.
+        # -P keeps a symlink a symlink, whichever it is, for that check to find.
         if [ -n "$CONTEXT" ]; then
           mkdir -m 700 "$INSTANCE_GUEST/context"
           if [ -d "$CONTEXT" ]; then
-            cp -R -- "$CONTEXT/." "$INSTANCE_GUEST/context/"
+            cp -R -P -- "$CONTEXT/." "$INSTANCE_GUEST/context/"
           else
-            cp -- "$CONTEXT" "$INSTANCE_GUEST/context/"
+            cp -P -- "$CONTEXT" "$INSTANCE_GUEST/context/"
+          fi
+          # A copy keeps its source's modes, which may leave the owner (the
+          # launcher, to whom the guest's agent is mapped) unable to read it:
+          # a file of another user's with mode 0004 passed the check at the
+          # top, and the pass below only takes permissions away.
+          chmod -R u+rwX -- "$INSTANCE_GUEST/context"
+          _CONTEXT_ODD="$(find "$INSTANCE_GUEST/context" -mindepth 1 ! -type f ! -type d -printf '  %P\n' | head -n 5 || true)"
+          if [ -n "$_CONTEXT_ODD" ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: it now holds" >&2
+            echo "       something other than regular files and directories, e.g.:" >&2
+            printf '%s\n' "$_CONTEXT_ODD" >&2
+            exit 1
+          fi
+          _CONTEXT_KIB="$(du -sk -- "$INSTANCE_GUEST/context" | cut -f1)"
+          if [ "$_CONTEXT_KIB" -gt $((_CONTEXT_MAX * 1024)) ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: it now takes $(((_CONTEXT_KIB + 1023) / 1024)) MiB; the limit is $_CONTEXT_MAX MiB (MICROVM_CONTEXT_MAX)." >&2
+            exit 1
           fi
         fi
 
