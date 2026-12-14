@@ -923,6 +923,33 @@
             printf '\e[?1000l\e[?1002l\e[?1003l\e[?1005l\e[?1006l\e[?1015l\e[?1004l\e[?2004l\e[=0;1u\e[?25h\e[0m' 2>/dev/null || true
           fi
         }
+        # The VM_TIMEOUT and terminal-size watchers (see below), gone, not
+        # just signalled, before the launcher goes on: they hold what the
+        # launcher's caller does, and so does a stop the first has under way,
+        # so a caller that checks its lock the moment the launcher returns
+        # must not find them still there. Both are told first, so that their
+        # bounded waits run side by side. Once a watcher has been waited for
+        # it is forgotten, so that cleanup, which runs this again on every
+        # exit (a hangup included, which a watcher's stop, a session of its
+        # own, does not get), neither signals a pid that may have been reused
+        # nor waits twice.
+        _end_watchers() {
+          local _p
+          for _p in "''${_WINSIZE_PID:-}" "''${_TIMEOUT_PID:-}"; do
+            if [ -n "$_p" ]; then kill "$_p" 2>/dev/null || true; fi
+          done
+          # Each forgotten the moment it has been waited for: a hangup during
+          # the other's wait runs this again, and must not signal a pid
+          # already reaped.
+          if [ -n "''${_WINSIZE_PID:-}" ]; then
+            wait "$_WINSIZE_PID" 2>/dev/null || true
+            _WINSIZE_PID=""
+          fi
+          if [ -n "''${_TIMEOUT_PID:-}" ]; then
+            wait "$_TIMEOUT_PID" 2>/dev/null || true
+            _TIMEOUT_PID=""
+          fi
+        }
         cleanup() {
           # On a signal, bash runs this at once, while QEMU may still be
           # ending (a stopped slice signals it too): wait, briefly, until it
@@ -935,6 +962,7 @@
             ${pkgs.util-linux}/bin/flock -w 10 "$INSTANCE_DIR/qemu.lock" true 2>/dev/null || true
           fi
           _term_reset
+          _end_watchers
           ${pkgs.systemd}/bin/systemctl --user stop "$UNIT" 2>/dev/null || true
           ${pkgs.systemd}/bin/systemctl --user stop "$AGENT_UNIT" 2>/dev/null || true
           ${pkgs.systemd}/bin/systemctl --user stop "$GUEST_UNIT" 2>/dev/null || true
@@ -2259,7 +2287,15 @@ EOF
             # The launcher runs under set -e, which holds in a trap: each kill
             # may find nothing (a nap has no group of its own), and must not
             # end the trap before it has waited.
-            trap '_js="$(jobs -p)"
+            # The same on a hangup, which reaches this watcher with the rest
+            # of the terminal's process group, but not the stop, a session of
+            # its own: without it the watcher would die at once and leave
+            # the stop running, with the caller's descriptors. The launcher
+            # then tells it to end as well; that is ignored once the trap has
+            # begun, since a second run would find the jobs the first has
+            # waited for gone, and exit before what is left of their groups.
+            trap 'trap "" TERM HUP
+                  _js="$(jobs -p)"
                   for _j in $_js; do kill "$_j" 2>/dev/null || true; kill -- "-$_j" 2>/dev/null || true; done
                   wait
                   _n=0
@@ -2267,7 +2303,7 @@ EOF
                     while kill -0 -- "-$_j" 2>/dev/null && [ "$_n" -lt 40 ]; do sleep 0.05; _n=$((_n + 1)); done
                     kill -0 -- "-$_j" 2>/dev/null && kill -KILL -- "-$_j" 2>/dev/null || true
                   done
-                  exit 0' TERM
+                  exit 0' TERM HUP
             _stop_vm () { # microvm-stop's options
               ${pkgs.util-linux}/bin/setsid ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
               wait "$!"
@@ -2341,8 +2377,8 @@ EOF
             # Ended by the launcher once QEMU has gone, and the nap with it:
             # it inherited whatever the launcher's caller holds open (a lock,
             # say), which it would keep for up to a second after the launcher
-            # had returned.
-            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null || true; done; wait; exit 0' TERM
+            # had returned. The same on a hangup.
+            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null || true; done; wait; exit 0' TERM HUP
             _send_size
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
@@ -2371,22 +2407,13 @@ EOF
         exec {_QEMU_LOCK_FD}>&-
         _QEMU_LOCK_FD=""
         _term_reset
-        # Gone, not just signalled, before the launcher goes on: they hold
-        # what the launcher's caller does, so a caller that checks its lock
-        # the moment the launcher returns must not find them still there.
-        if [ -n "$_WINSIZE_PID" ]; then
-          kill "$_WINSIZE_PID" 2>/dev/null || true
-          wait "$_WINSIZE_PID" 2>/dev/null || true
-        fi
-        if [ -n "$_TIMEOUT_PID" ]; then
-          kill "$_TIMEOUT_PID" 2>/dev/null || true
-          wait "$_TIMEOUT_PID" 2>/dev/null || true
-          # 124, as timeout(1) exits, so a caller can tell a run cut short
-          # from one that ended on its own.
-          if [ -e "$INSTANCE_DIR/timed-out" ]; then
-            echo "VM_TIMEOUT: the VM was stopped after $VM_TIMEOUT" >&2
-            _VM_RC=124
-          fi
+        _end_watchers
+        # 124, as timeout(1) exits, so a caller can tell a run cut short
+        # from one that ended on its own. Only the VM_TIMEOUT watcher leaves
+        # timed-out.
+        if [ -e "$INSTANCE_DIR/timed-out" ]; then
+          echo "VM_TIMEOUT: the VM was stopped after $VM_TIMEOUT" >&2
+          _VM_RC=124
         fi
 
         case "$EGRESS_POLICY" in
