@@ -2355,7 +2355,14 @@ EOF
           if [ -n "$_EGRESS_ALLOWLIST_FILE" ] && [ -f "$_EGRESS_ALLOWLIST_FILE" ]; then
             _ALLOW_SHA="$(sha256sum "$_EGRESS_ALLOWLIST_FILE" | cut -d' ' -f1)"
           fi
+          # What the guest was handed as context: the host path and what the copy holds.
+          _REC_CONTEXT_FILES=0; _REC_CONTEXT_BYTES=0
+          if [ -n "$CONTEXT" ]; then
+            _REC_CONTEXT_FILES="$(find "$INSTANCE_GUEST/context" -type f | wc -l)"
+            _REC_CONTEXT_BYTES="$(find "$INSTANCE_GUEST/context" -type f -printf '%s\n' | ${pkgs.gawk}/bin/awk '{ s += $1 } END { print s + 0 }')"
+          fi
           _RECORD_JSON="$(${pkgs.jq}/bin/jq -cn \
+            --arg context "$CONTEXT" --argjson contextFiles "$_REC_CONTEXT_FILES" --argjson contextBytes "$_REC_CONTEXT_BYTES" \
             --arg id "$ID" --arg flavor ${lib.escapeShellArg agentName} --arg booted "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg work "$WORK" --arg workspaceMode "$WORKSPACE_MODE" --arg guard "''${WORKSPACE_GUARD:-}" \
             --arg agentHome "$AGENT_DIR" --arg agentHomeMode "$AGENT_HOME_MODE" \
@@ -2374,6 +2381,7 @@ EOF
             '{version: 1, id: $id, flavor: $flavor, booted: $booted,
               workspace: {dir: $work, mode: $workspaceMode, guard: ($guard == "1")},
               agentHome: {dir: $agentHome, mode: $agentHomeMode},
+              context: (if $context == "" then null else {path: $context, files: $contextFiles, bytes: $contextBytes} end),
               shares: $shares,
               timeout: (if $timeout == 0 then null else {seconds: $timeout, graceSeconds: $grace} end),
               resources: {memMiB: ($mem | tonumber? // $mem), vcpus: ($vcpu | tonumber? // $vcpu)},

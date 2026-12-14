@@ -38,7 +38,8 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
 
   # --- a sealed launch ----------------------------------------------------------------
   HOLD=$TMPDIR/release
-  launch sealed LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_DENY=example.org \
+  mkdir -p $TMPDIR/rctx/sub; printf abcd > $TMPDIR/rctx/a.txt; printf xyz > $TMPDIR/rctx/sub/b.txt
+  launch sealed MICROVM_CONTEXT=$TMPDIR/rctx LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_DENY=example.org \
     AGENT_HOME_MODE=ephemeral WORKSPACE_MODE=ephemeral WORKSPACE_GUARD=1 VM_TIMEOUT=1h VM_MEM=6144 \
     ANTHROPIC_API_KEY=sk-secret-value EXTRA_ENV=FOO=bar-secret,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 HOLD=$HOLD &
   for _ in $(seq 1 300); do [ -e $TMPDIR/sealed/started ] && break; sleep 0.1; done
@@ -51,6 +52,9 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
       && [ "$(jq -r .resources.memMiB $B)" = 6144 ] \
       && ok "it records the workspace, agent home, timeout and resources the launch ran with" \
       || bad "workspace/home/timeout/resources: $(jq -c '{workspace, agentHome, timeout, resources}' $B)"
+    [ "$(jq -c .context $B)" = "{\"path\":\"$TMPDIR/rctx\",\"files\":2,\"bytes\":7}" ] \
+      && ok "it records the context: its host path, and the files and bytes of the copy" \
+      || bad "context in the record: $(jq -c .context $B)"
     E=$(jq -c .egress $B)
     if [ "$(jq -r .egress.policy $B)" = enforce ] && [ "$(jq -r .egress.builtinAllowlists $B)" = false ] \
        && [ "$(jq -c .egress.deny $B)" = '["example.org"]' ] \
@@ -87,6 +91,8 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
      && ! grep -q forge-secret-value $R; then
     ok "the record lists EGRESS_ENDPOINTS' endpoints after the built-in one: rules, tunnel, the credential's name and no value"
   else bad "endpoints in the record (rc $(cat $TMPDIR/endpoints/rc)): $(jq -c .egress.endpoints $R 2>/dev/null)"; cat $TMPDIR/endpoints/out >&2; fi
+
+  [ "$(jq -c .context $R)" = null ] && ok "a launch without MICROVM_CONTEXT records context null" || bad "context without one: $(jq -c .context $R)"
 
   # --- the verdict: clean, unreadable, and none without a record --------------------------
   launch clean LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 HOLD=$TMPDIR/release

@@ -562,6 +562,7 @@ It is written just before the VM boots and completed when the launch ends:
 | `id`, `flavor`, `booted` | the launch ID, the flavor, when the VM started |
 | `workspace` | `dir`, `mode` (`passthrough`/`ephemeral`), `guard` |
 | `agentHome` | `dir`, `mode` (`persistent`/`ephemeral`) |
+| `context` | the [`MICROVM_CONTEXT`](#per-launch-context) given: `path` (on the host), and `files` and `bytes` of the copy the guest reads; `null` without one |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
 | `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
 | `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost` (`DIRENV_ALLOW=1`) |
