@@ -2059,13 +2059,16 @@ EOF
             # moment to end (bounded: it is polled for two seconds at most, in all,
             # and what is still there then is killed, since it holds the caller's
             # descriptors).
+            # The launcher runs under set -e, which holds in a trap: each kill
+            # may find nothing (a nap has no group of its own), and must not
+            # end the trap before it has waited.
             trap '_js="$(jobs -p)"
-                  for _j in $_js; do kill "$_j" 2>/dev/null; kill -- "-$_j" 2>/dev/null; done
+                  for _j in $_js; do kill "$_j" 2>/dev/null || true; kill -- "-$_j" 2>/dev/null || true; done
                   wait
                   _n=0
                   for _j in $_js; do
                     while kill -0 -- "-$_j" 2>/dev/null && [ "$_n" -lt 40 ]; do sleep 0.05; _n=$((_n + 1)); done
-                    kill -0 -- "-$_j" 2>/dev/null && kill -KILL -- "-$_j" 2>/dev/null
+                    kill -0 -- "-$_j" 2>/dev/null && kill -KILL -- "-$_j" 2>/dev/null || true
                   done
                   exit 0' TERM
             _stop_vm () { # microvm-stop's options
@@ -2142,7 +2145,7 @@ EOF
             # it inherited whatever the launcher's caller holds open (a lock,
             # say), which it would keep for up to a second after the launcher
             # had returned.
-            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null; done; wait; exit 0' TERM
+            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null || true; done; wait; exit 0' TERM
             _send_size
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
