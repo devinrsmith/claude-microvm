@@ -2024,19 +2024,53 @@ EOF
             exec {_INSTANCE_LOCK_FD}>&-
             if [ -n "''${_EPHEMERAL_LOCK_FD:-}" ]; then exec {_EPHEMERAL_LOCK_FD}<&-; fi
             _started=$SECONDS
+            # Ended by the launcher once QEMU has gone, and what it started
+            # with it: the nap, and a stop under way. Those would otherwise
+            # hold what the launcher's caller holds open (a lock, say) after
+            # the launcher had returned. They are found in the job table, not
+            # by a pid kept in a variable, which a signal could beat to it. A
+            # stop is a session of its own, so that ending it ends what it
+            # sleeps and connects with too: the process first, so that it
+            # starts nothing more, then its group, which exists only once
+            # setsid has run. A stop is waited for, not run in the
+            # foreground: a trap does not run until a foreground command has,
+            # and that one waits for the launcher's lock, which is released
+            # only after the launcher has ended this watcher.
+            # The trap then waits for the group to be empty, since a wait is
+            # only for the stop's own process and what it started may take a
+            # moment to end (bounded: it is polled for two seconds at most, in all,
+            # and what is still there then is killed, since it holds the caller's
+            # descriptors).
+            # The launcher runs under set -e, which holds in a trap: each kill
+            # may find nothing (a nap has no group of its own), and must not
+            # end the trap before it has waited.
+            trap '_js="$(jobs -p)"
+                  for _j in $_js; do kill "$_j" 2>/dev/null || true; kill -- "-$_j" 2>/dev/null || true; done
+                  wait
+                  _n=0
+                  for _j in $_js; do
+                    while kill -0 -- "-$_j" 2>/dev/null && [ "$_n" -lt 40 ]; do sleep 0.05; _n=$((_n + 1)); done
+                    kill -0 -- "-$_j" 2>/dev/null && kill -KILL -- "-$_j" 2>/dev/null || true
+                  done
+                  exit 0' TERM
+            _stop_vm () { # microvm-stop's options
+              ${pkgs.util-linux}/bin/setsid ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop "$@" "$INSTANCE_DIR" >/dev/null 2>&1 &
+              wait "$!"
+            }
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
               if ${pkgs.util-linux}/bin/flock -n "$INSTANCE_DIR/lock" true 2>/dev/null; then exit 0; fi
               if [ $(( SECONDS - _started )) -ge "$_TIMEOUT_S" ]; then
                 : > "$INSTANCE_DIR/timed-out"
                 echo "VM_TIMEOUT: $VM_TIMEOUT is up — pressing the VM's power button" >&2
-                if ! ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop --timeout "$_GRACE_S" "$INSTANCE_DIR" >/dev/null 2>&1; then
+                if ! _stop_vm --timeout "$_GRACE_S"; then
                   echo "VM_TIMEOUT: still running $VM_TIMEOUT_GRACE later — stopping QEMU" >&2
-                  ${mkMicrovmTool pkgs "microvm-stop"}/bin/microvm-stop --force --timeout 30 "$INSTANCE_DIR" >/dev/null 2>&1 || true
+                  _stop_vm --force --timeout 30 || true
                 fi
                 exit 0
               fi
-              sleep 1
+              sleep 1 &
+              wait "$!" || true
             done
           ) </dev/null &
           _TIMEOUT_PID=$!
@@ -2089,6 +2123,11 @@ EOF
               printf '%s\n' "$size" >&"$_WINSIZE_FD" 2>/dev/null || true
             }
             trap _send_size WINCH
+            # Ended by the launcher once QEMU has gone, and the nap with it:
+            # it inherited whatever the launcher's caller holds open (a lock,
+            # say), which it would keep for up to a second after the launcher
+            # had returned.
+            trap 'for _j in $(jobs -p); do kill "$_j" 2>/dev/null || true; done; wait; exit 0' TERM
             _send_size
             while :; do
               [ -e "$INSTANCE_DIR/lock" ] || exit 0
@@ -2096,7 +2135,9 @@ EOF
               # A wait, not a plain sleep, so a SIGWINCH is handled at once;
               # the sleep keeps neither the pipe nor the terminal open.
               sleep 1 {_WINSIZE_FD}>&- {_TTY_FD}<&- &
-              wait $! || true
+              # A SIGWINCH ends the wait with the sleep still running; it is
+              # still in the job table, so the trap above ends it with the rest.
+              wait "$!" || true
             done
           ) </dev/null &
           _WINSIZE_PID=$!
@@ -2115,9 +2156,16 @@ EOF
         exec {_QEMU_LOCK_FD}>&-
         _QEMU_LOCK_FD=""
         _term_reset
-        if [ -n "$_WINSIZE_PID" ]; then kill "$_WINSIZE_PID" 2>/dev/null || true; fi
+        # Gone, not just signalled, before the launcher goes on: they hold
+        # what the launcher's caller does, so a caller that checks its lock
+        # the moment the launcher returns must not find them still there.
+        if [ -n "$_WINSIZE_PID" ]; then
+          kill "$_WINSIZE_PID" 2>/dev/null || true
+          wait "$_WINSIZE_PID" 2>/dev/null || true
+        fi
         if [ -n "$_TIMEOUT_PID" ]; then
           kill "$_TIMEOUT_PID" 2>/dev/null || true
+          wait "$_TIMEOUT_PID" 2>/dev/null || true
           # 124, as timeout(1) exits, so a caller can tell a run cut short
           # from one that ended on its own.
           if [ -e "$INSTANCE_DIR/timed-out" ]; then

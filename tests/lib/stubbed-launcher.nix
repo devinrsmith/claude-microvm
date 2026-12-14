@@ -15,7 +15,11 @@
 #              running until that file appears, or until it is powered off
 #              over QMP when QMP=1 has it answer QMP (commands in qmp,
 #              powered-off once off; QMP_IGNORE_POWERDOWN=1 ignores the
-#              power button).
+#              power button). SETSID_DELAY=<seconds> holds the VM_TIMEOUT
+#              watcher's stop that long before it becomes a session of its own;
+#              SETSID_STUBBORN=1 makes the stop one whose descendant takes a
+#              second to end once told to (SETSID_STUBBORN=ignore: one that
+#              ignores TERM, and ends only when killed).
 { pkgs, runner }:
 
 rec {
@@ -28,11 +32,13 @@ rec {
     sed -E \
       -e 's|/nix/store/[^/ ]*-systemd-[^/ ]*/bin/systemd-run|"$STUBS/systemd-run"|g' \
       -e 's|/nix/store/[^/ ]*-systemd-[^/ ]*/bin/systemctl|"$STUBS/systemctl"|g' \
+      -e 's|/nix/store/[^/ ]*-util-linux-[^/ ]*/bin/setsid|"$STUBS/setsid"|g' \
       -e 's|^( *)bash <\(|\1"$STUBS/qemu" <(|' \
       -e 's|/nix/var/nix/db/db\.sqlite|"$HOST_DB"|g' \
       ${runner}/bin/microvm-run > $out/bin/microvm-run
     grep -q '"$STUBS/qemu" <(' $out/bin/microvm-run || { echo "the QEMU invocation moved; update the stub pattern" >&2; exit 1; }
     grep -q '"$STUBS/systemd-run"' $out/bin/microvm-run || { echo "no systemd-run to stub" >&2; exit 1; }
+    grep -q '"$STUBS/setsid"' $out/bin/microvm-run || { echo "no setsid to stub" >&2; exit 1; }
     chmod +x $out/bin/microvm-run
   '';
 
@@ -67,6 +73,29 @@ rec {
   for a in "$@"; do case "$a" in --socket-path=*) sock="''${a#--socket-path=}" ;; esac; done
   ${pkgs.socat}/bin/socat UNIX-LISTEN:"$sock",fork /dev/null &
   echo $! > "$LOG/$unit.pid"
+  EOF
+  # setsid: the real one, after SETSID_DELAY seconds if that is set — a stop
+  # that has been started but is not yet a session of its own. The wait is a
+  # builtin read, so there is no child of the stub's to outlive it.
+  mkfifo $STUBS/never
+  # SETSID_STUBBORN=1 replaces the command with a stop whose descendant takes
+  # a second to end once it is told to: it has the caller's descriptors until
+  # then, and nothing waits for it but the group.
+  cat > $STUBS/setsid <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  if [ -n "''${SETSID_DELAY:-}" ]; then exec 3<> "$STUBS/never"; read -t "$SETSID_DELAY" -u 3 || true; fi
+  [ -z "''${SETSID_STUBBORN:-}" ] || set -- "$STUBS/stubborn"
+  exec ${pkgs.util-linux}/bin/setsid "$@"
+  EOF
+  cat > $STUBS/stubborn <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  (
+    exec 3<> "$STUBS/never"
+    if [ "''${SETSID_STUBBORN:-}" = ignore ]; then trap "" TERM; else trap 'sleep 1; exit 0' TERM; fi
+    # bounded, so that a launcher that fails to kill it leaves nothing for long
+    for _ in $(seq 300); do read -t 0.1 -u 3 || true; done
+  ) &
+  wait
   EOF
   cat > $STUBS/systemctl <<'EOF'
   #!${pkgs.bash}/bin/bash

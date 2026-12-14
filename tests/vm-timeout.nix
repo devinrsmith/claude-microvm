@@ -6,6 +6,8 @@
 #     exits 124, as timeout(1) does;
 #   - a guest that ignores the button is stopped with quit once the grace is
 #     up;
+#   - one that obeys it ends the launch at once, whatever the grace, and
+#     nothing the watcher started outlives the launcher;
 #   - a VM that ends on its own first exits as it did, with nothing sent over
 #     QMP, and promptly: the watcher does not outlive it;
 #   - the limit holds with the launcher killed outright;
@@ -16,7 +18,7 @@
 let
   harness = import ./lib/stubbed-launcher.nix { inherit pkgs runner; };
 in
-pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs.jq ]; } ''
+pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs.jq pkgs.util-linux ]; } ''
   fail=0
   ok ()  { echo "ok: $1"; }
   bad () { echo "FAIL: $1" >&2; fail=1; }
@@ -50,6 +52,84 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
     ok "a guest that ignores the button is stopped with quit after the grace"
   else bad "ignoring guest: rc $(cat $L/rc), qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
 
+  # --- the launcher does not wait out the grace -----------------------------------
+  # The watcher's stop waits for the launcher's lock, which goes only after
+  # the launcher's cleanup; the launcher waits for the watcher in that cleanup.
+  # So the watcher must end its stop when it is told to, not when the stop has
+  # run its course (the grace, here a minute), or the launcher is held up for
+  # that long after a guest that obeyed the button, and the watcher then says
+  # the VM is still running. The caller's lock, held on fd 9 as a caller of the
+  # launcher might, must be free the moment the launcher returns: the stop,
+  # and what it sleeps on, hold it too.
+  t0=$SECONDS
+  (
+    exec 9>$TMPDIR/callerlock; flock -n 9
+    launch prompt VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$NEVER
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock true; then echo free; else echo held; fi > $TMPDIR/callerlock.state
+  )
+  L=$TMPDIR/prompt
+  if [ "$(cat $L/rc)" = 124 ] && [ $(( SECONDS - t0 )) -lt 20 ]; then
+    ok "a guest that obeys the button ends the launch within seconds, not when the grace is up"
+  else bad "obeyed the button at 1s with a grace of 60: rc $(cat $L/rc), $(( SECONDS - t0 ))s"; cat $L/out >&2; fi
+  ! grep -q "still running" $L/out && ! grep -q '"quit"' $L/qmp \
+    && ok "...with no claim that it was still running, and no quit sent" || { bad "a stale stop: $(cat $L/qmp)"; cat $L/out >&2; }
+  [ "$(cat $TMPDIR/callerlock.state)" = free ] \
+    && ok "...and nothing the watcher started holds its caller's descriptors" \
+    || bad "the lock the caller held is still held when the launcher has returned"
+
+  # The launcher ends the watcher while its stop has been started but is not
+  # yet a session of its own (a group kill finds nothing then): the stop must
+  # go too, not run on and press the button of a VM that has gone. The VM is
+  # released at 3s, the stop held until 12s.
+  ( sleep 3; touch $TMPDIR/release-early-stop ) &
+  t0=$SECONDS
+  (
+    exec 9>$TMPDIR/callerlock2; flock -n 9
+    launch unborn VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$TMPDIR/release-early-stop SETSID_DELAY=12
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock2 true; then echo free; else echo held; fi > $TMPDIR/callerlock2.state
+  )
+  wait
+  L=$TMPDIR/unborn
+  if [ $(( SECONDS - t0 )) -lt 9 ] && [ "$(cat $TMPDIR/callerlock2.state)" = free ] && [ ! -s $L/qmp ]; then
+    ok "a stop not yet its own session is ended with the watcher: the launcher returns at once, the caller's lock free, no button pressed"
+  else bad "stop ended late or left behind: $(( SECONDS - t0 ))s, lock $(cat $TMPDIR/callerlock2.state), qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
+
+  # The stop has a descendant that takes a second to end once told to, as a
+  # sleep or a socket client might: the launcher must not return, and the
+  # caller's lock must not be held, while it is still there.
+  ( sleep 3; touch $TMPDIR/release-stubborn ) &
+  (
+    exec 9>$TMPDIR/callerlock3; flock -n 9
+    launch stubborn VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$TMPDIR/release-stubborn SETSID_STUBBORN=1
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock3 true; then echo free; else echo held; fi > $TMPDIR/callerlock3.state
+  )
+  wait
+  [ "$(cat $TMPDIR/callerlock3.state)" = free ] \
+    && ok "a descendant of the stop that is slow to end is gone when the launcher returns" \
+    || bad "a descendant of the stop still held the caller's lock when the launcher returned"
+
+  # a descendant of the stop that ignores TERM: told to end, it never does, and
+  # it has the caller's descriptors; the launcher must kill it, and still return
+  # within the bound.
+  ( sleep 3; touch $TMPDIR/release-deaf ) &
+  t0=$SECONDS
+  (
+    exec 9>$TMPDIR/callerlock4; flock -n 9
+    launch deaf VM_TIMEOUT=1 VM_TIMEOUT_GRACE=60 HOLD=$TMPDIR/release-deaf SETSID_STUBBORN=ignore
+    exec 9>&-
+    if flock -n $TMPDIR/callerlock4 true; then echo free; else echo held; fi > $TMPDIR/callerlock4.state
+  )
+  wait
+  [ "$(cat $TMPDIR/callerlock4.state)" = free ] \
+    && ok "a descendant of the stop that ignores TERM is killed, and the caller's lock is free" \
+    || bad "a descendant of the stop that ignores TERM still held the caller's lock when the launcher returned"
+  [ $((SECONDS - t0)) -lt 12 ] \
+    && ok "the launcher still returns promptly then" \
+    || bad "the launcher took $((SECONDS - t0))s with a stop's descendant that ignores TERM"
+
   # --- the VM ends first ----------------------------------------------------------
   ( sleep 2; touch $TMPDIR/release ) &
   t0=$SECONDS
@@ -58,6 +138,19 @@ pkgs.runCommand "vm-timeout" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite pkgs
   if [ "$(cat $L/rc)" = 0 ] && [ ! -s $L/qmp ] && [ $(( SECONDS - t0 )) -lt 15 ]; then
     ok "a VM that ends before the limit exits 0, promptly, with nothing sent over QMP"
   else bad "early end: rc $(cat $L/rc), $(( SECONDS - t0 ))s, qmp: $(cat $L/qmp 2>/dev/null)"; cat $L/out >&2; fi
+  wait
+
+  # The watcher naps on a sleep of its own, and both inherit what the
+  # launcher's caller holds open (a lock it took before the launch, say): once
+  # the launcher has returned, neither may still hold it.
+  ( sleep 2; touch $TMPDIR/release2 ) &
+  exec 8>$TMPDIR/callerlock
+  flock -n 8
+  launch early2 VM_TIMEOUT=1m HOLD=$TMPDIR/release2
+  exec 8>&-
+  if [ "$(cat $TMPDIR/early2/rc)" = 0 ] && flock -n $TMPDIR/callerlock true; then
+    ok "when the launcher returns, the watcher no longer holds its caller's descriptors"
+  else bad "the lock its caller held is still held when the launcher has returned (rc $(cat $TMPDIR/early2/rc))"; fi
   wait
 
   launch none HOLD=$TMPDIR/release
