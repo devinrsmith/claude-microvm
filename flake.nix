@@ -340,6 +340,23 @@
             echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT is not readable" >&2
             exit 1
           fi
+          # The copy lives in the runtime dir, which is tmpfs: memory that every
+          # launch and the user's session share. How much of it one launch may
+          # take is a deliberate choice (MiB, as VM_MEM and VM_STORE_SIZE are),
+          # refused with the size found, before anything is copied. What the
+          # source takes on disk, so a tree of many small files counts as it
+          # will in memory.
+          _CONTEXT_MAX="''${MICROVM_CONTEXT_MAX:-32}"
+          if ! [[ "$_CONTEXT_MAX" =~ ^[0-9]+$ ]] || [ "$_CONTEXT_MAX" -lt 1 ]; then
+            echo "error: MICROVM_CONTEXT_MAX must be an integer of at least 1 (MiB)." >&2
+            exit 1
+          fi
+          _CONTEXT_KIB="$(du -sk -- "$CONTEXT" | cut -f1)"
+          if [ "$_CONTEXT_KIB" -gt $((_CONTEXT_MAX * 1024)) ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT takes $(((_CONTEXT_KIB + 1023) / 1024)) MiB; the limit is $_CONTEXT_MAX MiB (MICROVM_CONTEXT_MAX)." >&2
+            echo "       The context is copied into memory for the launch: put large data in the project." >&2
+            exit 1
+          fi
         fi
 
         # --- Launch scope and slice ---

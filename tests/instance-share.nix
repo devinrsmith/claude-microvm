@@ -515,9 +515,31 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
        && [ -z "$(find $TMPDIR/ctxstate -name '*.args')" ]; then
       refused=$((refused + 1))
     else bad "MICROVM_CONTEXT=$p was not refused as the launcher's state ($want)"; cat $TMPDIR/ctxstate/out >&2; fi
-    rm -rf $TMPDIR/ctxstate
+    chmod -R u+w $TMPDIR/ctxstate; rm -rf $TMPDIR/ctxstate
   done
   [ $refused = 7 ] && ok "a context that is, holds or lies in the launcher's state (runtime root, data dir, agent home) is refused before any daemon starts"
+
+  # How much of the runtime tmpfs one launch may take is a choice, not an accident.
+  mkdir -p $TMPDIR/ctx-big; head -c 2097152 /dev/zero > $TMPDIR/ctx-big/data
+  launch ctxbig MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=1
+  if [ "$(cat $TMPDIR/ctxbig/rc)" != 0 ] && grep -qF 'takes 2 MiB; the limit is 1 MiB (MICROVM_CONTEXT_MAX)' $TMPDIR/ctxbig/out \
+     && [ -z "$(find $TMPDIR/ctxbig -name '*.args')" ] && gone; then
+    ok "a context over MICROVM_CONTEXT_MAX is refused with the size found, before any daemon"
+  else bad "an oversize context was not refused"; cat $TMPDIR/ctxbig/out >&2; fi
+  launch ctxbig2 MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=3
+  [ "$(cat $TMPDIR/ctxbig2/rc)" = 0 ] && [ "$(stat -c %s $TMPDIR/ctxbig2/boot/context/data)" = 2097152 ] \
+    && ok "...and one under it is taken" || { bad "a context under the limit was refused"; cat $TMPDIR/ctxbig2/out >&2; }
+  # The default is 32 MiB.
+  mkdir -p $TMPDIR/ctx-huge; head -c 35651584 /dev/zero > $TMPDIR/ctx-huge/data
+  launch ctxhuge MICROVM_CONTEXT=$TMPDIR/ctx-huge
+  grep -qF 'takes 34 MiB; the limit is 32 MiB (MICROVM_CONTEXT_MAX)' $TMPDIR/ctxhuge/out && [ "$(cat $TMPDIR/ctxhuge/rc)" != 0 ] \
+    && ok "...by default 32 MiB" || { bad "no default limit of 32 MiB"; cat $TMPDIR/ctxhuge/out >&2; }
+  rm -rf $TMPDIR/ctx-huge
+  for v in 0 abc -1; do
+    launch ctxmax MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=$v
+    if [ "$(cat $TMPDIR/ctxmax/rc)" != 0 ] && grep -qF 'MICROVM_CONTEXT_MAX must be an integer of at least 1' $TMPDIR/ctxmax/out; then :
+    else bad "MICROVM_CONTEXT_MAX=$v was not refused"; cat $TMPDIR/ctxmax/out >&2; fi
+  done
 
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3

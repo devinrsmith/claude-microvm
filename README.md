@@ -789,7 +789,10 @@ prompt.md  task.json
   reach a running guest, and the copy goes with the instance directory when
   the launch ends. It lives in the runtime dir, which is tmpfs: it costs host
   memory for as long as the VM runs, so it is for prompts and task data, not
-  datasets — put those in the project.
+  datasets — put those in the project. What one launch may take is
+  `MICROVM_CONTEXT_MAX`, in MiB (default `32`, as `VM_MEM` and `VM_STORE_SIZE`
+  are): a larger context is refused, with the size found, before anything is
+  copied.
 - **Refused, not skipped.** A path that does not exist or cannot be read, or a
   directory holding anything but regular files and directories — a symlink, a
   FIFO, a socket, a device — stops the launch before anything starts. A
@@ -1358,6 +1361,7 @@ Rebuild with `make claude`.
 | `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
 | `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
 | `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only — see [Per-launch context](#per-launch-context) | (none) |
+| `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found. At least 1 — see [Per-launch context](#per-launch-context) | `32` |
 | `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` |
 | `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) |
 | `VM_MEM` | VM memory in MB | `8192` |
