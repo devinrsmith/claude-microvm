@@ -998,7 +998,15 @@ domain is a line in a log and in the session-end report, nothing more.
 
 One caveat on the observe modes: attribution is DNS- and SNI-based, so
 traffic to a hardcoded IP (or with an encrypted ClientHello) appears as
-`ip:port` under "no observed hostname" rather than by name.
+`ip:port` under "no observed hostname" rather than by name. A TCP connection
+or a UDP flow (DNS and DHCP aside) to the gateway, `10.0.2.2` or `[fec0::2]`,
+is always listed there and marked as the gateway: it reaches the host's
+loopback only with `HOST_LOOPBACK=1`, and the report shows what the guest
+tried either way. A DNS query counts under the domains queried, and ICMP is
+not captured. IPv6 link-local and multicast traffic, DHCPv6 among it, is left
+out, as are IPv4 multicast and broadcast; IPv4 link-local
+(`169.254.0.0/16`, the cloud metadata service among it) is listed like any
+other address.
 
 #### Sealed modes: shadow and enforce
 

@@ -35,7 +35,7 @@
     # egress-report, and the generic allowlist. This flake keeps only the
     # consumer glue — the launcher and the agent-specific allowlists.
     microvm-policy = {
-      url = "github:nix-gizmos/microvm-policy/v0.8.0";
+      url = "github:nix-gizmos/microvm-policy/v0.8.1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
