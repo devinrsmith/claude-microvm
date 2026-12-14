@@ -796,6 +796,13 @@ prompt.md  task.json
   launch without its context is not the launch that was asked for. (A symlink
   would also mean something else in the guest, which resolves it against its
   own filesystem.) The path itself may be a symlink; it is resolved.
+- **Not the launcher's own state.** The context may not be, contain or lie in
+  what the launcher keeps: the runtime roots (every running launch's env file,
+  API keys included), the data directory (every agent home, sign-ins included),
+  or an explicit `AGENT_HOME` and the directories beside it. The checks are an
+  extra share's, both ways. For the same reason an
+  [`EGRESS_ENDPOINTS`](#user-defined-endpoints-egress_endpoints) `credential.file` may not be
+  inside the context, or be it.
 - **Visible.** The session contract lists it on the guest-share row — from
   where, how many files, how big — and `instance.json` records the host path
   as `context` (`null` without one).

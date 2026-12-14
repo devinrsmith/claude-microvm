@@ -22,7 +22,8 @@
 #   - MICROVM_CONTEXT, a file or directory, is copied to guest/context/ as it
 #     was at launch, read-only, with MICROVM_CONTEXT_DIR in the env file; two
 #     concurrent launches each get their own; anything but regular files and
-#     directories is refused before any daemon starts.
+#     directories is refused before any daemon starts, and so is one that is,
+#     holds or lies in the launcher's own state.
 #
 # What this cannot show is virtiofsd's --readonly holding against a guest: that
 # needs a guest kernel on the other end of the socket. The flag is checked on
@@ -497,6 +498,26 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
     chmod -R u+w $TMPDIR/ctxbad; rm -rf $TMPDIR/ctxbad
   done
   [ $refused = 4 ] && ok "a missing context, or one holding a symlink or a FIFO, or a FIFO itself, is refused before any daemon starts"
+
+  # The launcher's own state is not data to hand a guest: every launch's env file
+  # (API keys) is in the runtime root, every agent home in the data dir, either
+  # way round, as for an extra share.
+  XDG_DATA_HOME_D=$HOME/.local/share/claude-microvm
+  mkdir -p $XDG_DATA_HOME_D/sub $ROOT/vms
+  refused=0
+  for case in "$ROOT:is inside $XDG_RUNTIME_DIR/claude-microvm" "$ROOT/vms:is inside $XDG_RUNTIME_DIR/claude-microvm" \
+              "$XDG_RUNTIME_DIR:contains $XDG_RUNTIME_DIR/claude-microvm" "$HOME/.local/share:contains $XDG_DATA_HOME_D" \
+              "$XDG_DATA_HOME_D:contains $XDG_DATA_HOME_D" "$XDG_DATA_HOME_D/sub:is inside $XDG_DATA_HOME_D" \
+              "$AGENT_HOME:is inside $AGENT_HOME"; do
+    p=''${case%%:*}; want=''${case#*:}
+    launch ctxstate MICROVM_CONTEXT=$p
+    if [ "$(cat $TMPDIR/ctxstate/rc)" != 0 ] && grep -qF "$want, this launcher's state" $TMPDIR/ctxstate/out \
+       && [ -z "$(find $TMPDIR/ctxstate -name '*.args')" ]; then
+      refused=$((refused + 1))
+    else bad "MICROVM_CONTEXT=$p was not refused as the launcher's state ($want)"; cat $TMPDIR/ctxstate/out >&2; fi
+    rm -rf $TMPDIR/ctxstate
+  done
+  [ $refused = 7 ] && ok "a context that is, holds or lies in the launcher's state (runtime root, data dir, agent home) is refused before any daemon starts"
 
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3

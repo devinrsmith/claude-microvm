@@ -741,10 +741,31 @@
           done
           _SHARE_HOST+=("$_h")
         done
+        # MICROVM_CONTEXT is copied into the guest, so it may not be, or hold,
+        # anything of the launcher's: the runtime roots (every running launch's
+        # env file, API keys and all), the data dir (every agent home and its
+        # sign-ins), or an explicit AGENT_HOME and its siblings. The same
+        # checks as an extra share's, both ways, and before the copy. (This
+        # launch's own instance dir is inside a runtime root, so an ancestor of
+        # it is caught there.)
+        if [ -n "$CONTEXT" ]; then
+          for _s in "''${_STATE_IN[@]}"; do
+            case "$_s/" in "''${CONTEXT%/}"/*) echo "error: MICROVM_CONTEXT=$CONTEXT contains $_s, this launcher's state; use a path clear of it" >&2; exit 1 ;; esac
+          done
+          _ov="$(_runtime_overlap "$CONTEXT")"
+          if [ -n "$_ov" ]; then
+            echo "error: MICROVM_CONTEXT=$CONTEXT $_ov, this launcher's state; use a path clear of it" >&2
+            exit 1
+          fi
+          for _s in "''${_STATE_INSIDE[@]}"; do
+            case "''${CONTEXT%/}/" in "$_s"/*) echo "error: MICROVM_CONTEXT=$CONTEXT is inside $_s, this launcher's state; use a path clear of it" >&2; exit 1 ;; esac
+          done
+        fi
         # EGRESS_ENDPOINTS' key files stay on the host: one inside a share is
         # in the guest's reach, read-only or not — the work share, an agent
         # home (the data dir holds them all, or AGENT_HOME), an extra share,
-        # the runtime roots the instance shares live in. Resolved, as above.
+        # the context, the runtime roots the instance shares live in. Resolved,
+        # as above.
         while IFS= read -r _cf; do
           _c="$(realpath -m "$_cf")"
           _where=""
@@ -756,6 +777,11 @@
           for _h in "''${_SHARE_HOST[@]}"; do
             case "$_c/" in "''${_h%/}"/*) _where="inside the share $_h" ;; esac
           done
+          # The context is the guest's to read, whole.
+          if [ -n "$CONTEXT" ]; then
+            case "$_c/" in "''${CONTEXT%/}"/*) _where="inside MICROVM_CONTEXT=$MICROVM_CONTEXT" ;; esac
+            if [ "$_c" = "$CONTEXT" ]; then _where="MICROVM_CONTEXT=$MICROVM_CONTEXT itself"; fi
+          fi
           if [ -z "$_where" ]; then _where="$(_runtime_overlap "$_c")"; _where="''${_where#is }"; fi
           if [ -n "$_where" ]; then
             echo "error: EGRESS_ENDPOINTS: credential.file $_cf is $_where, in the guest's reach; keep it outside every share" >&2
