@@ -217,7 +217,9 @@ pkgs.runCommand "egress-config" { nativeBuildInputs = [ pkgs.jq pkgs.curl pkgs.g
            'git: true on 2 endpoints for h.example'; do
     refused "$m" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/bad.json T=x
   done
-  refused "EXTRA_ENV forwards FORGE_TOKEN, its credential, into the guest" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/eps.json FORGE_TOKEN=x EXTRA_ENV="A=1, FORGE_TOKEN" EGRESS_PCAP_MAXLEN=x
+  # A warning, then a refusal checked after it (a malformed registry mirror),
+  # so that the launch stops before it starts anything.
+  refused "EXTRA_ENV forwards FORGE_TOKEN, its credential, into the guest" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/eps.json FORGE_TOKEN=x EXTRA_ENV="A=1, FORGE_TOKEN" REGISTRY_MIRRORS=bogus
 
   # --- a whole launch, systemd and QEMU stubbed, the proxy real -----------------
   ${harness.preamble}

@@ -1273,6 +1273,14 @@ Rebuild with `make claude`.
 
 ### Environment variables
 
+The launcher checks every value before it starts anything, against
+`lib/settings.nix`, which this table is generated from. A value of the wrong
+form is refused: an integer out of range, a word not on the list, anything but
+`0` or `1` for an on/off setting. A setting that only some egress modes read
+gets a warning in the others. A budget or endpoints file, which would give no
+protection there, is refused.
+
+<!-- BEGIN settings-table: generated from lib/settings.nix; nix run .#settings-doc -- --write -->
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORK_DIR` | Host directory to mount at `/work` | Current directory |
@@ -1310,10 +1318,11 @@ Rebuild with `make claude`.
 | `API_BUDGET_TOKENS` | Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget) | (none) |
 | `EGRESS_ENDPOINTS` | JSON file of user-defined credentialed endpoints for `shadow`/`enforce` — a forge, a registry, an internal API: the credential stays with the proxy on the host, the guest gets `EGRESS_ENDPOINT_<NAME>_URL`, and `git: true` routes the forge's git URLs there. Refused in the other modes. See [User-defined endpoints](#user-defined-endpoints-egress_endpoints) | (none) |
 | `EGRESS_BUILTIN_TUNNEL` | `open` or `closed`: the `CONNECT` tunnel to the built-in model endpoints' hosts in `shadow`/`enforce`. Closed, a token of the guest's own reaches only the endpoint's paths and budget in `enforce` (`shadow` records the tunnel and lets it through). Unset, Claude's (`api.anthropic.com`) is closed and Gemini's and Codex's are open; `open` restores the tunnel, e.g. for claude.ai connectors. See [Sealed modes](#sealed-modes-shadow-and-enforce) | (per endpoint) |
-| `EGRESS_KEEP_PCAP` | Set to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
+| `EGRESS_KEEP_PCAP` | Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
 | `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` |
 | `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) |
 | `AGENTS_ARGS` | Extra arguments appended to the agent launch command. Use for one-shot prompts (e.g. `'-p "summarize this repo"'`) or to enable dangerous flags (e.g. `--dangerously-skip-permissions`). Re-parsed via `eval`, so quoting works. | (none) |
+<!-- END settings-table -->
 
 ### Pre-seeding agent settings
 

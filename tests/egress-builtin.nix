@@ -110,7 +110,7 @@ pkgs.runCommand "egress-builtin" { nativeBuildInputs = [ pkgs.curl pkgs.jq ]; } 
   mkdir -p w
   if EGRESS_BUILTIN=no WORK_DIR=$PWD/w "$script" >/dev/null 2>launch.err; then
     bad "EGRESS_BUILTIN=no was accepted"
-  elif grep -q "EGRESS_BUILTIN must be 1" launch.err; then ok "the launcher refuses EGRESS_BUILTIN=no"
+  elif grep -q "EGRESS_BUILTIN must be 0 or 1" launch.err; then ok "the launcher refuses EGRESS_BUILTIN=no"
   else bad "EGRESS_BUILTIN=no failed, but not with the validation message:"; cat launch.err >&2; fi
 
   [ "$fail" -eq 0 ] || exit 1

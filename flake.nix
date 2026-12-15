@@ -205,6 +205,35 @@
       };
       microvmTools = pkgs: map (mkMicrovmTool pkgs) [ "microvm-stop" ];
 
+      # The README's settings table (lib/settings.nix), with the defaults of the
+      # claude flavor's VM, which the README describes.
+      settingsTable = system: let c = self.nixosConfigurations."claude-${system}".config.claude-vm; in
+        (import ./lib/settings.nix {
+          inherit lib;
+          defaultMem = c.agent.mem; defaultVcpu = c.agent.vcpu;
+          defaultCriSize = c.cri.storageSize; defaultStoreSize = c.store.size;
+        }).table;
+      # Prints the table, or with --write [README] puts it between the
+      # README's settings-table markers.
+      mkSettingsDoc = pkgs: system: pkgs.writeShellApplication {
+        name = "settings-doc";
+        runtimeInputs = [ pkgs.gawk pkgs.coreutils ];
+        text = ''
+          table=${pkgs.writeText "settings-table.md" (settingsTable system)}
+          if [ "''${1:-}" != --write ]; then cat "$table"; exit 0; fi
+          readme=''${2:-README.md}
+          if ! grep -q '^<!-- BEGIN settings-table' "$readme" || ! grep -q '^<!-- END settings-table' "$readme"; then
+            echo "settings-doc: no settings-table markers in $readme" >&2; exit 1
+          fi
+          awk -v table="$table" '
+            /^<!-- BEGIN settings-table/ { print; while ((getline l < table) > 0) print l; skip = 1; next }
+            /^<!-- END settings-table/ { skip = 0 }
+            !skip' "$readme" > "$readme.new"
+          mv "$readme.new" "$readme"
+          echo "settings-doc: $readme updated"
+        '';
+      };
+
       mkRunnerScript = { pkgs, runner, dataDirName, apiKeyVars, agentName, settingsFile, defaultMem, defaultVcpu, defaultCriSize, storeDiskBacked, defaultStoreSize, egressReport, egressAllowlistSources, egressProxy, flavorEndpoints, shares ? { }, guardRepoDepth }:
         let
           virtiofsd = pkgs.virtiofsd;
@@ -453,98 +482,44 @@
           echo "error: DIRENV_ALLOW and DIRENV_REEVAL were removed: the launcher no longer evaluates the project's dev shell on the host. Run nix develop in the VM instead, and unset them" >&2
           exit 1
         fi
-        VM_MEM="''${VM_MEM:-${toString defaultMem}}"
-        VM_VCPU="''${VM_VCPU:-${toString defaultVcpu}}"
+        # Every setting's type, allowed values and egress modes, from
+        # lib/settings.nix: unset ones get their defaults here. What the
+        # schema cannot say (paths, files, formats of their own, settings that
+        # must or must not go together) is checked below, by hand.
+        ${(import ./lib/settings.nix { inherit lib defaultMem defaultVcpu defaultCriSize defaultStoreSize; }).checks {
+          skip = lib.optional (!storeDiskBacked) "VM_STORE_SIZE";
+        }}
         # A wall-clock limit on the VM: when it is up, the power button, and
         # QEMU's quit if the guest has not gone VM_TIMEOUT_GRACE later — see
         # "Wall-clock limit" below. Seconds, or with an s/m/h suffix; 0 is none.
-        VM_TIMEOUT="''${VM_TIMEOUT:-0}"
-        VM_TIMEOUT_GRACE="''${VM_TIMEOUT_GRACE:-60}"
         _seconds () { case "$1" in *h) echo $(( 10#''${1%h} * 3600 )) ;; *m) echo $(( 10#''${1%m} * 60 )) ;; *s) echo $(( 10#''${1%s} )) ;; *) echo $(( 10#$1 )) ;; esac; }
-        for _v in VM_TIMEOUT VM_TIMEOUT_GRACE; do
-          if ! [[ "''${!_v}" =~ ^[0-9]+[smh]?$ ]]; then
-            echo "error: $_v must be seconds, or a number with s, m or h (got '$(printf '%s' "''${!_v}")')" >&2
-            exit 1
-          fi
-        done
         _TIMEOUT_S="$(_seconds "$VM_TIMEOUT")"
         _GRACE_S="$(_seconds "$VM_TIMEOUT_GRACE")"
-        CRI_STORAGE_SIZE="''${CRI_STORAGE_SIZE:-${toString defaultCriSize}}"
-        ${lib.optionalString storeDiskBacked ''VM_STORE_SIZE="''${VM_STORE_SIZE:-${toString defaultStoreSize}}"''}
         RUNTIME="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
         # --- Egress policy (monitor / alert) ---
         # Passive observation of the guest's traffic via a QEMU filter-dump
         # object on the netdev. Neither mode blocks anything; the
         # enforcing modes (shadow, enforce) arrive with the egress proxy —
-        # see README "Egress policy". Validated up front so a typo cannot
-        # launch an unobserved session the user believes is being watched.
-        EGRESS_POLICY="''${EGRESS_POLICY:-open}"
-        case "$EGRESS_POLICY" in
-          open|monitor|alert|shadow|enforce) ;;
-          *)
-            echo "error: EGRESS_POLICY must be open, monitor, alert, shadow or enforce (got '$EGRESS_POLICY')" >&2
-            exit 1 ;;
-        esac
-        case "$EGRESS_POLICY" in
-          open|monitor)
-            if [ -n "''${EGRESS_ALLOW:-}" ] || [ -n "''${EGRESS_ALLOWLIST:-}" ] || [ -n "''${EGRESS_DENY:-}" ]; then
-              echo "warning: EGRESS_ALLOW / EGRESS_ALLOWLIST / EGRESS_DENY are only read by EGRESS_POLICY=alert|shadow|enforce — ignored" >&2
-            fi ;;
-        esac
+        # see README "Egress policy". Validated up front (with the settings,
+        # above) so a typo cannot launch an unobserved session the user
+        # believes is being watched.
         # EGRESS_BUILTIN=0 drops the built-in allowlists (microvm-policy's
         # common.txt and the flavor's own), leaving only EGRESS_ALLOWLIST and
         # EGRESS_ALLOW. The agent's model endpoints are on no allowlist — the
         # proxy reverse-proxies them under their own path grant — so they stay
-        # reachable.
-        EGRESS_BUILTIN="''${EGRESS_BUILTIN:-1}"
-        case "$EGRESS_BUILTIN" in
-          0|1) ;;
-          *)
-            echo "error: EGRESS_BUILTIN must be 1 (the built-in allowlists apply) or 0 (only EGRESS_ALLOWLIST and EGRESS_ALLOW) (got '$EGRESS_BUILTIN')" >&2
-            exit 1 ;;
-        esac
-        if [ "$EGRESS_BUILTIN" = 0 ]; then
-          case "$EGRESS_POLICY" in
-            open|monitor) echo "warning: EGRESS_BUILTIN is only read by EGRESS_POLICY=alert|shadow|enforce — ignored" >&2 ;;
-          esac
-        fi
+        # reachable. (Checked with the settings, above.)
         # HOST_LOOPBACK=1 gives the unsealed modes back the path slirp always
         # had: the guest's gateway, 10.0.2.2 (fec0::2), is the host's loopback
         # — for a registry cache or a model server listening there. Off by
-        # default. The sealed modes have no such path and ignore it.
-        HOST_LOOPBACK="''${HOST_LOOPBACK:-0}"
-        case "$HOST_LOOPBACK" in
-          0|1) ;;
-          *)
-            echo "error: HOST_LOOPBACK must be 0 or 1 (got '$HOST_LOOPBACK')" >&2
-            exit 1 ;;
-        esac
-        case "$EGRESS_POLICY" in
-          shadow|enforce)
-            if [ "$HOST_LOOPBACK" = 1 ]; then
-              echo "warning: HOST_LOOPBACK=1 is ignored under EGRESS_POLICY=$EGRESS_POLICY — the seal leaves no direct path to the host" >&2
-            fi ;;
-        esac
+        # default. The sealed modes have no such path and ignore it. (Checked
+        # with the settings, above.)
         # API_BUDGET_REQUESTS / API_BUDGET_TOKENS cap what the session may spend
         # on each model-API endpoint; the shadow/enforce proxy refuses past
         # them (403, audited over_budget). A spending limit asked for and not
         # applied is worse than none, so outside those policies it is an error,
-        # not a warning.
-        for _v in API_BUDGET_REQUESTS API_BUDGET_TOKENS; do
-          if [ -n "''${!_v:-}" ] && ! [[ "''${!_v}" =~ ^[1-9][0-9]{0,17}$ ]]; then
-            echo "error: $_v must be a positive integer (got: ''${!_v})" >&2
-            exit 1
-          fi
-        done
-        if [ -n "''${API_BUDGET_REQUESTS:-}''${API_BUDGET_TOKENS:-}" ]; then
-          case "$EGRESS_POLICY" in
-            shadow|enforce) ;;
-            *)
-              echo "error: API_BUDGET_REQUESTS / API_BUDGET_TOKENS need EGRESS_POLICY=shadow|enforce: the egress proxy is what enforces them" >&2
-              exit 1 ;;
-          esac
-        fi
+        # not a warning (lib/settings.nix, above). What the schema cannot say:
+        # a flavor whose tokens the proxy cannot count.
         ${if egressMetered == [ ] then ''
         if [ -n "''${API_BUDGET_TOKENS:-}" ]; then
           echo "error: API_BUDGET_TOKENS: the egress proxy cannot count ${agentName}'s tokens (it reads only Anthropic's usage); API_BUDGET_REQUESTS caps it by requests" >&2
@@ -553,15 +528,7 @@
         # EGRESS_BUILTIN_TUNNEL: open|closed for the built-in model endpoints'
         # hosts, overriding each endpoint's default (egressEndpoints.tunnel;
         # README "Sealed modes"). Only the sealed modes have a proxy to apply it.
-        case "''${EGRESS_BUILTIN_TUNNEL:-}" in
-          "" | open | closed) ;;
-          *)
-            echo "error: EGRESS_BUILTIN_TUNNEL must be open or closed, not '$EGRESS_BUILTIN_TUNNEL'" >&2
-            exit 1 ;;
-        esac
-        if [ -n "''${EGRESS_BUILTIN_TUNNEL:-}" ] && [ "$EGRESS_POLICY" != shadow ] && [ "$EGRESS_POLICY" != enforce ]; then
-          echo "warning: EGRESS_BUILTIN_TUNNEL is only read by EGRESS_POLICY=shadow|enforce — ignored" >&2
-        fi
+        # (Checked with the settings, above.)
         # EGRESS_ENDPOINTS: user-defined credentialed endpoints (README
         # "User-defined endpoints"), served by the sealed modes' proxy as the
         # model APIs are — the credential stays on the host. Checked here,
@@ -570,7 +537,8 @@
         # the guest's env and git config, the contract and the launch record
         # all read; _EGRESS_USER_HOSTS feeds the contract's deny notes
         # (scripts/egress-rules.awk). Outside shadow/enforce it is an error, as
-        # a budget is: nothing would hold the credential back.
+        # a budget is: nothing would hold the credential back (lib/settings.nix,
+        # with the settings above).
         # tests/egress-config.nix extracts the region between these markers
         # and runs it on fixtures; keep it self-contained on EGRESS_ENDPOINTS,
         # EGRESS_POLICY, EXTRA_ENV and the credentials' own variables.
@@ -578,12 +546,6 @@
         _EGRESS_USER_EPS="[]"
         _EGRESS_USER_HOSTS=""
         if [ -n "''${EGRESS_ENDPOINTS:-}" ]; then
-          case "$EGRESS_POLICY" in
-            shadow|enforce) ;;
-            *)
-              echo "error: EGRESS_ENDPOINTS needs EGRESS_POLICY=shadow|enforce: the egress proxy is what holds the credentials and applies the rules" >&2
-              exit 1 ;;
-          esac
           if [ ! -f "$EGRESS_ENDPOINTS" ] || [ ! -r "$EGRESS_ENDPOINTS" ]; then
             echo "error: EGRESS_ENDPOINTS=$EGRESS_ENDPOINTS is not a readable file" >&2
             exit 1
@@ -632,31 +594,15 @@
           _EGRESS_USER_HOSTS="$(${pkgs.jq}/bin/jq -r '.[] | [.host, .name] + .allowedPaths | join("\t")' <<< "$_EGRESS_USER_EPS")"
         fi
         # END egress-endpoints
-        if ! [[ "''${EGRESS_PCAP_MAXLEN:-4096}" =~ ^[0-9]+$ ]]; then
-          echo "error: EGRESS_PCAP_MAXLEN must be an integer (captured bytes per packet)" >&2
-          exit 1
-        fi
-        WORKSPACE_MODE="''${WORKSPACE_MODE:-passthrough}"
-        case "$WORKSPACE_MODE" in
-          passthrough|ephemeral) ;;
-          *)
-            echo "error: WORKSPACE_MODE must be passthrough or ephemeral (got '$WORKSPACE_MODE')" >&2
-            exit 1 ;;
-        esac
         # persistent: one agent home per project, kept across launches.
         # ephemeral: a fresh one for this launch, removed when it ends — see
         # "Agent home" below.
-        AGENT_HOME_MODE="''${AGENT_HOME_MODE:-persistent}"
         case "$AGENT_HOME_MODE" in
-          persistent) ;;
           ephemeral)
             if [ -n "''${AGENT_HOME:-}" ]; then
               echo "error: AGENT_HOME_MODE=ephemeral makes its own agent home for the launch; unset AGENT_HOME (got '$AGENT_HOME')" >&2
               exit 1
             fi ;;
-          *)
-            echo "error: AGENT_HOME_MODE must be persistent or ephemeral (got '$AGENT_HOME_MODE')" >&2
-            exit 1 ;;
         esac
         # The launcher's own host state — agent homes, the ephemeral ones and
         # their sweep, the egress logs beside them — must not lie inside the
@@ -789,13 +735,6 @@
         done < <(${pkgs.jq}/bin/jq -r '.[].credential.file // empty' <<< "$_EGRESS_USER_EPS")
         # virtiofsd's --cache policy for the /work share; the agent-home share
         # keeps the default. See README "Work share caching".
-        WORK_CACHE="''${WORK_CACHE:-auto}"
-        case "$WORK_CACHE" in
-          auto|always|never|metadata) ;;
-          *)
-            echo "error: WORK_CACHE must be auto, always, never or metadata (got '$WORK_CACHE')" >&2
-            exit 1 ;;
-        esac
         # Registry mirrors for the container runtimes, as
         # <registry>=http[s]://<host>[:<port>],... — see README "Registry
         # mirrors". Checked whole here, before anything touches the host; the
@@ -841,10 +780,6 @@
             fi
             _MIRROR_SEEN="$_MIRROR_SEEN''${_m%%=*},"
           done
-          case "$EGRESS_POLICY" in
-            shadow|enforce)
-              echo "warning: REGISTRY_MIRRORS is ignored under EGRESS_POLICY=$EGRESS_POLICY — the seal blocks direct connections, so pulls go through the egress proxy" >&2 ;;
-          esac
         fi
         EGRESS_DIR=""
         EGRESS_PCAP=""
@@ -871,32 +806,15 @@
         _tilde() { case "$1" in "$HOME"/*) printf '~/%s' "''${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
         _tailf() { case "$1" in "$HOME"/*) printf "tail -f ~/'%s'" "''${1#"$HOME"/}" ;; *) printf "tail -f '%s'" "$1" ;; esac; }
 
-        # Volume size knobs are integers in MiB. Validate before QEMU sees them:
-        # a bad value otherwise surfaces as a mkfs failure or, worse, a store
-        # too small to hold a dev shell — which looks like a Nix bug from inside
-        # the guest.
-        if ! [[ "$CRI_STORAGE_SIZE" =~ ^[0-9]+$ ]]; then
-          echo "error: CRI_STORAGE_SIZE must be an integer in MiB (0 disables the disk)" >&2
-          exit 1
-        fi
-        if [ "$CRI_STORAGE_SIZE" -ne 0 ] && [ "$CRI_STORAGE_SIZE" -lt 1024 ]; then
-          echo "error: CRI_STORAGE_SIZE must be at least 1024 MiB, or 0 to run without container storage" >&2
-          exit 1
-        fi
-        if [ "$CRI_STORAGE_SIZE" -eq 0 ] && [ -n "''${ENABLE_CRI:-}" ]; then
+        # Volume size knobs are integers in MiB, checked with the settings
+        # (above) before QEMU sees them: a bad value otherwise surfaces as a
+        # mkfs failure or, worse, a store too small to hold a dev shell — which
+        # looks like a Nix bug from inside the guest.
+        if [ "$((10#$CRI_STORAGE_SIZE))" -eq 0 ] && [ -n "''${ENABLE_CRI:-}" ]; then
           echo "warning: CRI_STORAGE_SIZE=0 with ENABLE_CRI=''${ENABLE_CRI} — container storage will" >&2
           echo "         fall back to the VM's RAM-backed rootfs. Image pulls will consume memory," >&2
           echo "         and layer unpack may fail on ownership. Unset CRI_STORAGE_SIZE to get a disk." >&2
-        fi${lib.optionalString storeDiskBacked ''
-
-        if ! [[ "$VM_STORE_SIZE" =~ ^[0-9]+$ ]] || [ "$VM_STORE_SIZE" -lt 1024 ]; then
-          echo "error: VM_STORE_SIZE must be an integer of at least 1024 (MiB)." >&2
-          echo "       Unlike CRI_STORAGE_SIZE, 0 is not accepted: the writable store is mounted" >&2
-          echo "       in the initrd and /nix/store's overlay requires it, so a missing disk is a" >&2
-          echo "       failed boot, not a fallback to RAM. Build with claude-vm.store.diskBacked" >&2
-          echo "       = false for the RAM-backed store (see README)." >&2
-          exit 1
-        fi''}
+        fi
 
         # --- Instance dir (per launch, in the runtime dir) ---
         # Everything this launch keeps for itself lives under one directory,
@@ -1059,7 +977,7 @@
           fi
           # The summary report is the artifact that persists; the raw capture
           # goes unless the user asked to keep it.
-          if [ -n "$EGRESS_PCAP" ] && [ -z "''${EGRESS_KEEP_PCAP:-}" ]; then
+          if [ -n "$EGRESS_PCAP" ] && [ "''${EGRESS_KEEP_PCAP:-0}" != 1 ]; then
             rm -f "$EGRESS_PCAP"
           fi
           if [ -n "$STORE_IMG" ]; then
@@ -2485,7 +2403,7 @@ EOF
             elif [ "$_EGRESS_RC" -ne 0 ]; then
               echo "warning: egress report failed (exit $_EGRESS_RC) — see $_EGRESS_REPORT" >&2
             fi
-            if [ -n "''${EGRESS_KEEP_PCAP:-}" ]; then
+            if [ "''${EGRESS_KEEP_PCAP:-0}" = 1 ]; then
               echo "egress capture kept: $EGRESS_PCAP"
             fi
             # cleanup() removes the capture (unless EGRESS_KEEP_PCAP is set):
@@ -2736,6 +2654,9 @@ EOF
           # Re-exported from microvm-policy so `nix run .#egress-report`
           # keeps working against this flake.
           inherit (policyPkgs) egress-report egress-proxy;
+          # nix run .#settings-doc -- --write: the README's settings table,
+          # from lib/settings.nix.
+          settings-doc = mkSettingsDoc pkgs system;
           # Also in every flavor's package, beside microvm-run; on its own for
           # whatever drives launches from outside (`nix run .#microvm-stop`).
           microvm-stop = mkMicrovmTool pkgs "microvm-stop";
@@ -2754,6 +2675,24 @@ EOF
       # is not reachable from in there at all.
       checks = forSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
         module-hardening = import ./tests/module-hardening.nix { inherit pkgs; };
+        settings-checks = import ./tests/settings-checks.nix {
+          inherit pkgs;
+          runner = self.packages.${system}.claude;
+        };
+        settings-env = import ./tests/settings-env.nix {
+          inherit pkgs lib;
+          runners = map (f: self.packages.${system}.${f}) [ "claude" "gemini" "codex" "pi" ];
+          inherit ((import ./lib/settings.nix { inherit lib; })) settings;
+        };
+        # The README's settings table is lib/settings.nix's, word for word.
+        settings-doc = pkgs.runCommand "settings-doc" { } ''
+          awk '/^<!-- BEGIN settings-table/ { f = 1; next } /^<!-- END settings-table/ { f = 0 } f' ${./README.md} > readme-table.md
+          if ! diff -u readme-table.md ${pkgs.writeText "settings-table.md" (settingsTable system)}; then
+            echo "FAIL: README.md's settings table is not lib/settings.nix's; run: nix run .#settings-doc -- --write" >&2
+            exit 1
+          fi
+          touch $out
+        '';
         launch-record = import ./tests/launch-record.nix {
           inherit pkgs lib;
           runner = self.packages.${system}.claude;
