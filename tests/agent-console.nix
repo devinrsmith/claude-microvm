@@ -11,7 +11,11 @@
 #     powers off;
 #   - an agent that ends powers the VM off, without the suspend hint;
 #   - only the console's own login shell starts the agent and powers off when
-#     left: not one on another terminal, nor one below the agent.
+#     left: not one on another terminal, nor one below the agent;
+#   - a failed host-loopback check (/run/host-loopback-probe-failed, from
+#     microvm-policy's host-loopback-probe) keeps the agent from starting,
+#     names HOST_LOOPBACK=1, and powers off — unless
+#     HOST_LOOPBACK_PROBE_IGNORE=1.
 { pkgs, lib, config }:
 
 let
@@ -19,9 +23,12 @@ let
   rendered = config.programs.bash.interactiveShellInit;
   evalLine = "eval \"${launch} \${AGENTS_ARGS:-}\"";
   consoleTest = "[ \"$(tty 2>/dev/null)\" = /dev/hvc0 ]";
+  # microvm-policy's host-loopback-probe leaves it when the check fails.
+  loopbackMarker = "/run/host-loopback-probe-failed";
   init = assert lib.hasInfix evalLine rendered; assert lib.hasInfix consoleTest rendered;
-    lib.replaceStrings [ evalLine consoleTest ]
-      [ "eval \"$FAKE_AGENT\"" "[ \"$(tty 2>/dev/null)\" = \"$TEST_CONSOLE\" ]" ] rendered;
+    assert lib.hasInfix loopbackMarker rendered;
+    lib.replaceStrings [ evalLine consoleTest loopbackMarker ]
+      [ "eval \"$FAKE_AGENT\"" "[ \"$(tty 2>/dev/null)\" = \"$TEST_CONSOLE\" ]" "\"\${LOOPBACK_MARKER:-/nonexistent}\"" ] rendered;
 in
 pkgs.runCommand "agent-console" {
   nativeBuildInputs = [ pkgs.util-linux pkgs.bashInteractive pkgs.coreutils pkgs.gnugrep pkgs.git ];
@@ -104,6 +111,18 @@ pkgs.runCommand "agent-console" {
   EXTRA=MICROVM_AGENT=claude run nested yes 'key echo up-$((6*7))\n' "wait out:^up-42" 'key exit\n' "wait out:logout"
   ready nested && [ "$(events nested)" = "" ] && ok "nor does one on the console below the agent (MICROVM_AGENT set)" \
     || { bad "nested: events '$(events nested)'"; tail -20 $T/nested/out.txt >&2; }
+
+  # --- the host-loopback check failed at boot -------------------------------------------------
+  printf 'host-loopback-probe: FAILED — the host%ss loopback is reachable from this guest.\n' "'" > $T/loopback-failed
+  EXTRA="LOOPBACK_MARKER=$T/loopback-failed" run loopback yes "wait poweroff"
+  [ "$(events loopback)" = "poweroff" ] && grep -q '^host-loopback-probe: FAILED' $T/loopback/out.txt \
+    && grep -q 'Launch with HOST_LOOPBACK=1' $T/loopback/out.txt && grep -q 'EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1' $T/loopback/out.txt \
+    && ok "a failed host-loopback check keeps the agent from starting, names HOST_LOOPBACK=1, and powers off" \
+    || { bad "loopback check failed: events '$(events loopback)'"; tail -20 $T/loopback/out.txt >&2; }
+  EXTRA="LOOPBACK_MARKER=$T/loopback-failed HOST_LOOPBACK_PROBE_IGNORE=1" run loopback-ignored yes "wait agent-running" "finish" "wait poweroff"
+  [ "$(events loopback-ignored)" = "agent-running agent-done poweroff" ] \
+    && ok "...unless HOST_LOOPBACK_PROBE_IGNORE=1" \
+    || { bad "HOST_LOOPBACK_PROBE_IGNORE=1: events '$(events loopback-ignored)'"; tail -20 $T/loopback-ignored/out.txt >&2; }
 
   [ "$fail" -eq 0 ] || exit 1
   touch $out

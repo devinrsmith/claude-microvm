@@ -550,6 +550,18 @@ COPYEOF
           echo "and report this as a bug."
           _microvm_refused=1
         fi
+        # The unsealed modes keep the host's loopback out of the guest's reach
+        # (passt, --no-map-gw); the launcher's canary there must not answer
+        # (microvm-policy's host-loopback-probe). If it did, the session would
+        # reach every service on the host's loopback while the contract says
+        # it cannot: the same silent downgrade, refused the same way.
+        if [ -f /run/host-loopback-probe-failed ] && [ "''${HOST_LOOPBACK_PROBE_IGNORE:-0}" != "1" ]; then
+          cat /run/host-loopback-probe-failed
+          echo "refusing to start ${cfg.name}. Launch with HOST_LOOPBACK=1 to let the guest"
+          echo "reach the host's loopback on purpose, or EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1"
+          echo "to override, and report this as a bug."
+          _microvm_refused=1
+        fi
         if [ -n "$_microvm_refused" ]; then
           sudo poweroff
         else

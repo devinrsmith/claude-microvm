@@ -474,13 +474,15 @@ jq . "$XDG_RUNTIME_DIR"/claude-microvm/vms/*/instance.json
 #  "egressPolicy":"open","namespace":null,
 #  "sockets":{"qmp":…,"work":…,"agentHome":…,"guest":…},
 #  "slice":"claude_microvm.slice",
-#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null}}
+#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null,
+#           "net":…,"loopbackCanary":…}}
 ```
 
 `units` are the `systemctl --user` units the launch runs (see
 [Launch scope](#launch-scope)); `egress` is set only under
-`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host, and
-`scope` is null if the launch could not have one.
+`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host,
+`net` (passt) only under `open|monitor|alert`, and `loopbackCanary` only there
+without `HOST_LOOPBACK=1`; `scope` is null if the launch could not have one.
 
 The QMP socket gives full control of the VM, e.g.
 `echo '{"execute":"qmp_capabilities"}{"execute":"query-status"}' | socat - UNIX-CONNECT:<qmp.sock>`.
@@ -618,6 +620,8 @@ claude_microvm.slice
     claude_microvm-<id>-agent-home.service  virtiofsd for agent home
     claude_microvm-<id>-guest.service       virtiofsd for the read-only guest share
     claude_microvm-<id>-egress.service      the egress proxy or follower, when the policy runs one
+    claude_microvm-<id>-net.service         passt, the network, in open/monitor/alert
+    claude_microvm-<id>-loopback-canary.service  the host-loopback check's canary, ditto, unless HOST_LOOPBACK=1
 ```
 
 The scope holds the VM's processes, and the slice the whole launch, so each
@@ -918,7 +922,21 @@ By default the VM has unrestricted outbound access (`EGRESS_POLICY=open`).
 > only DNS to `10.0.2.3` still goes to the host's resolver, wherever it
 > listens. `HOST_LOOPBACK=1` turns the mapping back on, for a registry cache
 > or a model server on the host's loopback (see
-> [Registry mirrors](#registry-mirrors)). Services the host offers on other
+> [Registry mirrors](#registry-mirrors)). What keeps the mapping off is
+> `--no-map-gw` itself, with the passt that agent-vm pins, the one
+> `tests/passt-host-loopback.nix` runs. On top of that, each launch has a
+> tripwire for a regression on the machine it runs on: the launcher listens
+> on a free port of the host's loopback (a canary,
+> `claude_microvm-<id>-loopback-canary`, that accepts and closes), and the
+> guest tries to reach it through its gateway (`10.0.2.2` and `fec0::2`) at
+> boot, before the agent starts, once it has a route to both, for at most two
+> seconds. If it connects, or a route is still missing after 30 seconds, the
+> agent does not start, and the console names `HOST_LOOPBACK=1` as the way to
+> allow it on purpose (override with `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`).
+> It is a tripwire, not a proof: with no listener the probe would pass too,
+> so a canary that fails after it was up stops the launch. One killed
+> outright on the host (SIGKILL, the OOM killer) cannot, which no guest can
+> bring about. The session contract's `loopback` row says it is checked. Services the host offers on other
 > addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable, as from
 > any machine on the network. The sealed modes stay on slirp and close it
 > with `restrict=on`, and the guest checks the seal at boot (see
@@ -1310,7 +1328,8 @@ Rebuild with `make claude`.
 | `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — |
 | `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) |
 | `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` |
-| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
+| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Without it, each launch checks at boot that the guest cannot reach the host's loopback, and does not start the agent if it can. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
+| `HOST_LOOPBACK_PROBE_IGNORE` | Set inside the guest, through `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`: start the agent although the boot-time check reached the host's loopback (which `HOST_LOOPBACK=0` should have kept out of reach). For diagnosis; `HOST_LOOPBACK=1` is the deliberate way. See [Egress policy](#egress-policy) | (unset) |
 | `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) |
 | `EGRESS_ALLOWLIST` | Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce` | (none) |
 | `EGRESS_BUILTIN` | `0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy) | `1` |

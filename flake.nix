@@ -35,7 +35,7 @@
     # egress-report, and the generic allowlist. This flake keeps only the
     # consumer glue — the launcher and the agent-specific allowlists.
     microvm-policy = {
-      url = "github:nix-gizmos/microvm-policy/v0.8.1";
+      url = "github:nix-gizmos/microvm-policy/v0.9.1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -104,6 +104,79 @@
         "--dns-forward" "10.0.2.3"
       ];
       passtNoHostLoopback = [ "--no-map-gw" ];
+
+      # The canary for the guest's boot-time host-loopback check (#62): in the
+      # unsealed modes without HOST_LOOPBACK=1, the launcher runs it as a unit
+      # of the launch on a free port of the host's 127.0.0.1 (and of ::1, with
+      # a second argument of 6), and hands the guest the addresses it would
+      # reach it by if the gateway still led to the host's loopback:
+      # HOST_LOOPBACK_PROBE=10.0.2.2:<port>,[fec0::2]:<port>. microvm-policy's
+      # host-loopback-probe tries them at boot, and one that connects keeps
+      # the agent from starting (modules/base.nix). It accepts and closes.
+      #
+      # It must outlive the guest's check: with no listener, a gateway mapped
+      # to the host's loopback would refuse the probe, and a refusal passes.
+      # So once both listeners answer, it is armed, and says so by creating
+      # the fifth argument, a file: the launcher waits for that, not for the
+      # listeners, so a launch only goes on with a canary that is armed. If
+      # a listener ends after that, it stops the launch's slice, the third
+      # argument, which takes passt with it, and with passt the guest's only
+      # path to the host, and leaves the fourth, a file, for the launcher to
+      # say why. One that does not come up (a port it could not bind, or a
+      # listener that ends before it is armed) only ends it, with 1 and no
+      # fifth file: the launcher tries another port. Armed, it looks at its
+      # listeners every half second rather than waiting for one to end: a
+      # wait -n can miss one that ended before it began. Stopped itself
+      # (TERM, with KillMode=mixed so that only it gets the signal), it ends
+      # its listeners and nothing else. Killed outright (SIGKILL, the OOM
+      # killer) it can do nothing: that takes the host, not the guest, and
+      # the check is a tripwire for a regression, not the guarantee, which is
+      # --no-map-gw with the pinned passt (tests/passt-host-loopback.nix).
+      mkLoopbackCanary = pkgs: pkgs.writeShellScript "host-loopback-canary" ''
+        set -u
+        port=$1 v6=''${2:-4} slice=''${3:-} ended=''${4:-} armedfile=''${5:-}
+        # Its listeners gone before it is: ended, then waited for.
+        trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+        pids=()
+        ${pkgs.socat}/bin/socat TCP4-LISTEN:"$port",bind=127.0.0.1,reuseaddr,fork /dev/null &
+        pids+=($!)
+        if [ "$v6" = 6 ]; then
+          ${pkgs.socat}/bin/socat TCP6-LISTEN:"$port",bind='[::1]',ipv6only=1,reuseaddr,fork /dev/null &
+          pids+=($!)
+        fi
+        alive () { local p; for p in "''${pids[@]}"; do kill -0 "$p" 2>/dev/null || return 1; done; }
+        answers () {
+          (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null \
+            && { [ "$v6" != 6 ] || (exec 3<>"/dev/tcp/::1/$port") 2>/dev/null; }
+        }
+        armed="" n=0
+        while [ "$n" -lt 50 ] && alive; do
+          if answers && alive; then armed=1; break; fi
+          ${pkgs.coreutils}/bin/sleep 0.1
+          n=$((n + 1))
+        done
+        if [ -z "$armed" ]; then
+          kill $(jobs -p) 2>/dev/null
+          wait
+          echo "host-loopback-canary: no listener on port $port" >&2
+          exit 1
+        fi
+        # Armed from here: whatever ends a listener now stops the slice.
+        if [ -n "$armedfile" ]; then : > "$armedfile"; fi
+        while alive; do
+          ${pkgs.coreutils}/bin/sleep 0.5 &
+          wait "$!" || true
+        done
+        trap "" TERM INT
+        echo "host-loopback-canary: a listener on port $port ended''${slice:+ — stopping the launch ($slice)}" >&2
+        if [ -n "$ended" ]; then : > "$ended" 2>/dev/null || true; fi
+        if [ -n "$slice" ]; then
+          ${pkgs.systemd}/bin/systemctl --user stop --no-block "$slice" 2>/dev/null || true
+        fi
+        kill $(jobs -p) 2>/dev/null
+        wait
+        exit 1
+      '';
 
       # What MICROVM_NAMESPACE may be (see "Namespace" in the launcher). It
       # names systemd units and a directory, and a dash in a slice name is a
@@ -877,6 +950,9 @@
         # passt, in the unsealed modes only; NET_UNIT is set once it is started.
         NET_SOCK="$_INSTANCE_PATH/net.sock"
         NET_UNIT=""
+        # The host-loopback canary, in the unsealed modes without
+        # HOST_LOOPBACK=1; CANARY_UNIT is set once it is started.
+        CANARY_UNIT=""
         _SHARE_SOCK=() _SHARE_UNIT=()
         for _i in "''${!_SHARE_NAMES[@]}"; do
           _SHARE_SOCK+=("$_INSTANCE_PATH/share-''${_SHARE_NAMES[$_i]}.sock")
@@ -974,6 +1050,13 @@
           fi
           if [ -n "$NET_UNIT" ]; then
             ${pkgs.systemd}/bin/systemctl --user stop "$NET_UNIT" 2>/dev/null || true
+          fi
+          if [ -n "$CANARY_UNIT" ]; then
+            ${pkgs.systemd}/bin/systemctl --user stop "$CANARY_UNIT" 2>/dev/null || true
+            if [ -n "$INSTANCE_DIR" ] && [ -e "$INSTANCE_DIR/loopback-canary-ended" ]; then
+              echo "error: the canary on the host's loopback ended while the VM ran, so the launch was stopped: the guest's check that it cannot reach the host's loopback would have passed without it — see:" >&2
+              echo "       journalctl --user -u $CANARY_UNIT" >&2
+            fi
           fi
           # The summary report is the artifact that persists; the raw capture
           # goes unless the user asked to keep it.
@@ -1180,6 +1263,10 @@
         case "$EGRESS_POLICY" in alert|shadow|enforce) _EGRESS_UNIT_NAME="$UNIT_STEM-egress" ;; esac
         _NET_UNIT_NAME="" _NET_SOCK_NAME=""
         case "$EGRESS_POLICY" in open|monitor|alert) _NET_UNIT_NAME="$UNIT_STEM-net" _NET_SOCK_NAME="$NET_SOCK" ;; esac
+        _CANARY_UNIT_NAME=""
+        case "$EGRESS_POLICY" in open|monitor|alert)
+          [ "$HOST_LOOPBACK" = 1 ] || _CANARY_UNIT_NAME="$UNIT_STEM-loopback-canary" ;;
+        esac
         _SHARES_JSON="[]"
         for _i in "''${!_SHARE_NAMES[@]}"; do
           _SHARES_JSON="$(${pkgs.jq}/bin/jq -c \
@@ -1198,7 +1285,7 @@
           --arg qmp "$QMP_SOCK" --arg workSock "$SOCK" --arg agentHomeSock "$AGENT_SOCK" --arg guestSock "$GUEST_SOCK" \
           --arg scopeUnit "$_MICROVM_SCOPE" --arg slice "$SLICE" \
           --arg workUnit "$UNIT" --arg agentHomeUnit "$AGENT_UNIT" --arg guestUnit "$GUEST_UNIT" --arg egressUnit "$_EGRESS_UNIT_NAME" \
-          --arg netUnit "$_NET_UNIT_NAME" --arg netSock "$_NET_SOCK_NAME" \
+          --arg netUnit "$_NET_UNIT_NAME" --arg netSock "$_NET_SOCK_NAME" --arg canaryUnit "$_CANARY_UNIT_NAME" \
           '{version: 1, pid: $pid, flavor: $flavor, name: $name, vmId: $vmId, id: $id, started: $started,
             work: $work, agentHome: $agentHome, agentHomeMode: $agentHomeMode, guest: $guest, guestMount: "/run/microvm",
             egressPolicy: $egressPolicy,
@@ -1210,7 +1297,8 @@
             slice: $slice,
             units: {scope: (if $scopeUnit == "" then null else $scopeUnit end), work: $workUnit, agentHome: $agentHomeUnit, guest: $guestUnit,
                     egress: (if $egressUnit == "" then null else $egressUnit end),
-                    net: (if $netUnit == "" then null else $netUnit end)}}' \
+                    net: (if $netUnit == "" then null else $netUnit end),
+                    loopbackCanary: (if $canaryUnit == "" then null else $canaryUnit end)}}' \
           > "$INSTANCE_DIR/instance.json.new"
         # Read-only, against accidental edits, and put in place whole, so a
         # tool never reads half of it. It describes the launch; the tools here
@@ -1435,6 +1523,54 @@ EOF
           _NET_SOCK_ESC=$(printf '%s' "$NET_SOCK" | ${pkgs.gnused}/bin/sed -e 's/[\\&|]/\\&/g')
         ;; esac
 
+        # --- Host-loopback canary, EGRESS_POLICY=open|monitor|alert ---
+        # --no-map-gw is what keeps the host's loopback out of the guest's
+        # reach; this checks that it does, on the machine the launch runs on.
+        # A listener on a free port of the host's 127.0.0.1 (and ::1, if the
+        # host has it), as a unit of the launch like passt; the guest is told
+        # where it would find it if its gateway led to the host's loopback
+        # (HOST_LOOPBACK_PROBE, below), and microvm-policy's
+        # host-loopback-probe tries that at boot: a connection keeps the agent
+        # from starting (modules/base.nix). Under passt the attempt leaves as
+        # an ordinary flow to 10.0.2.2 and is not refused but goes unanswered,
+        # so the guest gives it a short timeout. Not with HOST_LOOPBACK=1:
+        # the loopback is open on purpose then.
+        _CANARY_PORT="" _CANARY_V6=""
+        if [ -n "$_CANARY_UNIT_NAME" ]; then
+          # The host's ::1, if it has one: /proc/net/if_inet6 lists it on lo.
+          if ${pkgs.gnugrep}/bin/grep -q '^0\{31\}1 ' /proc/net/if_inet6 2>/dev/null; then _CANARY_V6=6; fi
+          _canary_taken () {
+            (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null \
+              || { [ -n "$_CANARY_V6" ] && (exec 3<>"/dev/tcp/::1/$1") 2>/dev/null; }
+          }
+          CANARY_UNIT="$_CANARY_UNIT_NAME"
+          # A random port in the dynamic range, again if it is taken: the
+          # unit ends at once when a listener cannot bind. Up once the canary
+          # says it is armed (see mkLoopbackCanary), not when its listeners
+          # answer: one that ended in between would leave it unarmed, and the
+          # guest's check passing on a dead canary.
+          _CANARY_ARMED="$INSTANCE_DIR/loopback-canary-armed"
+          for _try in 1 2 3 4 5; do
+            rm -f "$_CANARY_ARMED"
+            _p=$(( 49152 + RANDOM % 16384 ))
+            _canary_taken "$_p" && continue
+            ${pkgs.systemd}/bin/systemd-run --user --unit="$CANARY_UNIT" --collect "''${_UNIT_PROPS[@]}" -p KillMode=mixed "$(describe "canary on the host's loopback, for the guest's check")" \
+              -- ${mkLoopbackCanary pkgs} "$_p" "''${_CANARY_V6:-4}" "$SLICE" "$INSTANCE_DIR/loopback-canary-ended" "$_CANARY_ARMED"
+            for i in $(seq 1 60); do
+              if [ -e "$_CANARY_ARMED" ]; then _CANARY_PORT=$_p; break; fi
+              ${pkgs.systemd}/bin/systemctl --user is-active --quiet "$CANARY_UNIT" || break
+              sleep 0.1
+            done
+            [ -n "$_CANARY_PORT" ] && break
+            ${pkgs.systemd}/bin/systemctl --user stop "$CANARY_UNIT" 2>/dev/null || true
+          done
+          if [ -z "$_CANARY_PORT" ]; then
+            echo "error: the canary on the host's loopback, for the guest's check that it cannot reach it, did not come up — see:" >&2
+            echo "       journalctl --user -u $CANARY_UNIT" >&2
+            exit 1
+          fi
+        fi
+
         # --- Agent settings seed ---
         ${if settingsFile != null then ''
         # AGENT_SETTINGS pre-seeds the agent's own config file into the agent
@@ -1584,6 +1720,12 @@ EOF
         # overlay.
         echo "WORKSPACE_GUARD=''${WORKSPACE_GUARD:-}" >> "$INSTANCE_ENV"
         echo "WORKSPACE_MODE=$WORKSPACE_MODE" >> "$INSTANCE_ENV"
+        # Read by microvm-policy's host-loopback-probe (after v0.8.1): where the
+        # canary above would be, were the gateway still the host's loopback.
+        # Each must not connect; the agent does not start if one does.
+        if [ -n "$_CANARY_PORT" ]; then
+          echo "HOST_LOOPBACK_PROBE=10.0.2.2:$_CANARY_PORT''${_CANARY_V6:+,[fec0::2]:$_CANARY_PORT}" >> "$INSTANCE_ENV"
+        fi
         case "$EGRESS_POLICY" in
           shadow|enforce)
             # The key never enters the guest: the agent talks plaintext HTTP
@@ -2075,6 +2217,7 @@ EOF
             _hint "without HOST_LOOPBACK=1 they do not"
           else
             _row loopback ok "the host's is out of reach: 10.0.2.2 is not the host (passt)"
+            _cont "checked at boot: if the guest reaches a canary there (port $_CANARY_PORT), the agent does not start"
             _hint "HOST_LOOPBACK=1 opens it, e.g. for a registry cache there"
           fi ;;
         esac
@@ -2751,10 +2894,16 @@ EOF
           inherit pkgs lib passtArgs passtNoHostLoopback;
           runner = self.packages.${system}.claude;
         };
+        loopback-canary = import ./tests/loopback-canary.nix {
+          inherit pkgs;
+          canary = mkLoopbackCanary pkgs;
+        };
         passt-host-loopback = import ./tests/passt-host-loopback.nix {
           inherit pkgs lib passtArgs passtNoHostLoopback;
           qemu = self.nixosConfigurations."claude-${system}".config.microvm.qemu.package;
           egressReport = self.packages.${system}.egress-report;
+          hostLoopbackCanary = mkLoopbackCanary pkgs;
+          hostLoopbackProbe = microvm-policy.packages.${system}.host-loopback-probe;
         };
         launch-scope = import ./tests/launch-scope.nix {
           inherit pkgs lib;

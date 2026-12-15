@@ -6,8 +6,14 @@
 #
 #   PROBE <url> => [<body, or wget's error>]
 #
+# With check=<host:port>,… it also runs microvm-policy's host-loopback check
+# (host-loopback-probe, the agent VM's boot-time check on its own) on them,
+# and prints
+#
+#   CHECK rc=<0 none answered | 1 one did | 2 unreadable> [<its output>]
+#
 # then "== done", and powers off.
-{ pkgs }:
+{ pkgs, hostLoopbackProbe ? null }:
 
 let
   kernel = pkgs.linuxPackages.kernel;
@@ -17,6 +23,7 @@ let
     rootModules = [ "virtio_pci" "virtio_net" "af_packet" ];
     allowMissing = true;
   };
+  probeBin = if hostLoopbackProbe == null then "false" else "${hostLoopbackProbe}/bin/host-loopback-probe";
   init = pkgs.writeScript "init" ''
     #!${pkgs.busybox}/bin/sh
     export PATH=${pkgs.busybox}/bin
@@ -43,6 +50,13 @@ let
           r=$(timeout 10 wget -q -T 6 -O - "$u" 2>&1 | head -c 200 | tr '\n' ' ')
           echo "PROBE $u => [$r]"
         done ;;
+      check=*)
+        # Under emulation in emulation a process starts slowly: a timeout
+        # well above the guest's 2s, so that a connection that would succeed
+        # is not cut short here. What the test is after is which netdev
+        # lets it, not how long the guest waits.
+        r=$(timeout 60 ${probeBin} -t 10 $(echo "''${t#check=}" | tr ',' ' ') 2>&1); rc=$?
+        echo "CHECK rc=$rc [$(echo "$r" | tr '\n' ' ')]" ;;
       esac
     done
     echo "== done"

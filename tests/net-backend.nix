@@ -7,11 +7,17 @@
 #     and --no-map-gw, and points QEMU's netdev at its socket (-netdev
 #     stream); monitor and alert keep their filter-dump on that netdev;
 #     instance.json names the unit and the socket, and the cleanup stops it;
+#   - they also run the canary for the guest's boot-time host-loopback check
+#     (#62): a unit of the launch, bound to its scope, listening on a port of
+#     the dynamic range on the host's 127.0.0.1 (and ::1 when there is one);
+#     the env file tells the guest to probe it through the gateway
+#     (HOST_LOOPBACK_PROBE=10.0.2.2:<port>,[fec0::2]:<port>), the contract's
+#     loopback row says so, and the cleanup stops it;
 #   - HOST_LOOPBACK=1 leaves --no-map-gw out, and the contract says the
-#     host's loopback is reachable; a value other than 0 or 1 is refused
-#     before any daemon starts;
+#     host's loopback is reachable; there is no canary and nothing to probe;
+#     a value other than 0 or 1 is refused before any daemon starts;
 #   - shadow and enforce stay on slirp, sealed (restrict=on + guestfwd), with
-#     no passt at all, HOST_LOOPBACK=1 or not.
+#     no passt and no canary at all, HOST_LOOPBACK=1 or not.
 #
 # What passt then does with a guest's packets — that 10.0.2.2 and fec0::2 no
 # longer reach the host's loopback while the internet still answers — needs a
@@ -38,6 +44,11 @@ pkgs.runCommand "net-backend" { nativeBuildInputs = [ pkgs.sqlite pkgs.jq ]; } '
   passt_args=${lib.escapeShellArg (lib.concatStringsSep " " passtArgs)}
   no_host=${lib.escapeShellArg (lib.concatStringsSep " " passtNoHostLoopback)}
   has () { [[ " $(tr '\n' ' ' < $1)" == *" $2 "* ]]; }
+  # Whether this sandbox has ::1, as the launcher reads it.
+  host_v6=0; grep -q '^0\{31\}1 ' /proc/net/if_inet6 2>/dev/null && host_v6=1
+  # No canary, and nothing for the guest to probe.
+  no_canary () { [ "$(jq -r .units.loopbackCanary $1/instance.json)" = null ] && [ -z "$(find $1 -name '*-loopback-canary.*')" ] \
+    && ! grep -q '^HOST_LOOPBACK_PROBE=' $1/boot/env && ! grep -q 'checked at boot' $1/out; }
 
   # The netdev line of the QEMU script the launch ran.
   netdev () { grep -o -- "-netdev '[^']*'\( -object 'filter-dump[^']*'\)\?" $1/qemu.sh; }
@@ -76,6 +87,30 @@ pkgs.runCommand "net-backend" { nativeBuildInputs = [ pkgs.sqlite pkgs.jq ]; } '
     grep -qx "$unit" $L/stopped && ok "$mode: the cleanup stops passt" || bad "$mode: passt not stopped: $(cat $L/stopped)"
     grep -q "loopback.*out of reach: 10.0.2.2 is not the host" $L/out \
       && ok "$mode: the contract says the host's loopback is out of reach" || bad "$mode: no loopback row in the contract"
+
+    # The canary for the guest's boot-time check: a unit of the launch on a
+    # port of the host's loopback, which the guest is told to probe.
+    cu=$(jq -r .units.loopbackCanary $J); CA=$L/$cu.args
+    if [ "$cu" = "claude_microvm-$lid-loopback-canary" ] && [ -f $CA ] && grep -q -- '-host-loopback-canary$' <(head -1 $CA); then
+      ok "$mode: the canary runs as claude_microvm-<id>-loopback-canary, named in instance.json"
+    else bad "$mode: canary unit '$cu', args $(cat $CA 2>/dev/null | tr '\n' ' ')"; continue; fi
+    port=$(sed -n 2p $CA)
+    if [ "$host_v6" = 1 ]; then want_v6=6 want="HOST_LOOPBACK_PROBE=10.0.2.2:$port,[fec0::2]:$port"
+    else want_v6=4 want="HOST_LOOPBACK_PROBE=10.0.2.2:$port"; fi
+    if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 49152 ] && [ "$port" -le 65535 ] && [ "$(sed -n 3p $CA)" = "$want_v6" ]; then
+      ok "$mode: on a port of the dynamic range ($port), on ::1 too if the host has it"
+    else bad "$mode: canary args $(tr '\n' ' ' < $CA)"; fi
+    for want_opt in "BindsTo=claude_microvm-$lid.scope" "--slice=claude_microvm-$lid.slice" "LogExtraFields=MICROVM_ID=$lid"; do
+      grep -qx -- "$want_opt" $L/$cu.opts || bad "$mode: the canary unit lacks $want_opt"
+    done
+    [ "$(grep -c '^HOST_LOOPBACK_PROBE=' $L/boot/env)" = 1 ] && grep -qxF "$want" $L/boot/env \
+      && ok "$mode: the guest is told to probe it: $want" \
+      || bad "$mode: env file has [$(grep '^HOST_LOOPBACK_PROBE' $L/boot/env)], want [$want]"
+    grep -q "checked at boot: if the guest reaches a canary there (port $port), the agent does not start" $L/out \
+      && ok "$mode: the contract's loopback row says it is checked at boot" || bad "$mode: the contract does not mention the check"
+    grep -qx "$cu" $L/stopped && ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null \
+      && ok "$mode: the cleanup stops the canary, and its port is closed again" \
+      || bad "$mode: canary not stopped: $(cat $L/stopped)"
   done
 
   launch reach HOST_LOOPBACK=1
@@ -85,6 +120,8 @@ pkgs.runCommand "net-backend" { nativeBuildInputs = [ pkgs.sqlite pkgs.jq ]; } '
   else bad "HOST_LOOPBACK=1: rc $(cat $L/rc), passt $(cat $L/$unit.args 2>/dev/null | tr '\n' ' ')"; fi
   grep -q "loopback.*the host's: 10.0.2.2 and fec0::2 reach its 127.0.0.1 and ::1" $L/out \
     && ok "...and the contract says the host's loopback is reachable" || bad "HOST_LOOPBACK=1: the contract does not say so"
+  no_canary $L && ok "HOST_LOOPBACK=1: no canary, and no HOST_LOOPBACK_PROBE for the guest" \
+    || bad "HOST_LOOPBACK=1: a canary or a probe: $(jq -c .units $L/instance.json), $(grep HOST_LOOPBACK_PROBE $L/boot/env)"
 
   launch badval HOST_LOOPBACK=yes
   L=$TMPDIR/badval
@@ -106,6 +143,8 @@ pkgs.runCommand "net-backend" { nativeBuildInputs = [ pkgs.sqlite pkgs.jq ]; } '
     else bad "$mode: netdev [$nd], net unit $(jq -r .units.net $J)"; fi
     grep -q "HOST_LOOPBACK=1 is ignored under EGRESS_POLICY=$mode" $L/out \
       && ok "$mode: HOST_LOOPBACK=1 is ignored, and it says so" || bad "$mode: no word on HOST_LOOPBACK"
+    no_canary $L && ok "$mode: no canary, and no HOST_LOOPBACK_PROBE for the guest" \
+      || bad "$mode: a canary or a probe: $(jq -c .units $J), $(grep HOST_LOOPBACK_PROBE $L/boot/env)"
     if sed 's/\x1b\[[0-9;]*m//g' $L/out | grep -qE '^  loopback +'; then
       bad "$mode: a loopback row in a sealed contract"
     fi

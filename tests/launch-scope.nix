@@ -4,13 +4,14 @@
 # asks for a scope and binds its daemons to it. Whether that does anything is
 # up to systemd, so here it runs for real: a NixOS VM with a lingering user,
 # the built launcher started from a login session as it would be from a
-# terminal, real systemd-run, real virtiofsd and passt. Only QEMU is replaced, by a
-# stand-in that stays up — as a VM would — until told to exit.
+# terminal, real systemd-run, real virtiofsd, passt and the host-loopback
+# canary. Only QEMU is replaced, by a stand-in that stays up — as a VM would —
+# until told to exit.
 #
 #   - the launcher and its "VM" run in the launch scope, which with the three
-#     virtiofsd units and passt makes up the launch's own slice, nested in
-#     claude_microvm.slice; the units are bound to the scope, described, and
-#     tagged in the journal with the launch's ID;
+#     virtiofsd units, passt and the canary makes up the launch's own slice,
+#     nested in claude_microvm.slice; the units are bound to the scope,
+#     described, and tagged in the journal with the launch's ID;
 #   - stopping that slice stops the whole launch, and its cleanup runs;
 #   - killing the launcher with SIGKILL, which no trap sees, leaves the daemons
 #     running while the VM does, and systemd stops them when it exits;
@@ -119,8 +120,9 @@ pkgs.testers.runNixOSTest {
         return {line.split()[0] for line in out.splitlines() if line.strip()}
 
     def daemons(inst):
-        # The three virtiofsd, and passt: EGRESS_POLICY is open here.
-        return [inst["units"][k] for k in ("work", "agentHome", "guest", "net")]
+        # The three virtiofsd, passt and the host-loopback canary:
+        # EGRESS_POLICY is open here.
+        return [inst["units"][k] for k in ("work", "agentHome", "guest", "net", "loopbackCanary")]
 
     def wait_stopped(unit):
         machine.wait_until_fails(user(f"is-active --quiet {unit}"), timeout=timedelta(seconds=60))
