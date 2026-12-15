@@ -14,7 +14,6 @@ The agent starts automatically on boot. Exiting the agent shuts down the VM.
 - **Per-project state that persists.** Sessions, credentials and settings live in a host directory that survives relaunches. Each agent gets its own; several VMs can run against the same project, or different ones in parallel.
 - **Four agents from one set of modules.** Claude Code, Gemini CLI, Codex CLI and Pi — see [Flavors](#flavors).
 - **Container runtimes on demand.** Docker, containerd, CRI-O and Podman, activated per launch with `ENABLE_CRI` and backed by a real disk rather than the share.
-- **Your dev shell inside the guest.** A project's `flake.nix` or devenv shell is evaluated once on the host, cached, and sourced at boot — no Nix evaluation in the VM.
 - **Little left behind.** The writable Nix store is a per-run sparse disk removed on exit; [Leaving nothing on the host](#leaving-nothing-on-the-host) inventories everything else and how to avoid it.
 
 ## Flavors
@@ -76,9 +75,6 @@ WORK_DIR=/path/to/project make claude.run
 # Run multiple VMs on the same project (each gets a random instance ID)
 make claude.run   # terminal 1
 make claude.run   # terminal 2
-
-# Load WORK_DIR's dev shell (flake.nix or devenv) into the agent's PATH
-DIRENV_ALLOW=1 make claude.run
 
 # Use a custom directory for agent home
 AGENT_HOME=~/.claude-vm make claude.run
@@ -400,10 +396,8 @@ project's usual `<basename>-<hash>-egress`, the record of what each launch did.
 A launcher killed outright leaves its directory behind; the next ephemeral
 launch of the same flavor removes every one whose launch is no longer running.
 
-It cannot be combined with `AGENT_HOME` (the launch picks the directory), nor
-with `DIRENV_ALLOW=1`: the dev shell's guard against evaluating Nix files a
-guest rewrote remembers its last evaluation in agent home, and a fresh one
-would let every evaluation through unprompted. It also refuses a `WORK_DIR` that
+It cannot be combined with `AGENT_HOME` (the launch picks the directory). It
+also refuses a `WORK_DIR` that
 contains its own state (`$XDG_DATA_HOME/<agent>-microvm`, or `AGENT_HOME`'s
 parent), such as `WORK_DIR=$HOME` or `/`, and one that lies inside
 `$XDG_DATA_HOME/<agent>-microvm` (its `.ephemeral` directory, a launch's home):
@@ -475,13 +469,15 @@ jq . "$XDG_RUNTIME_DIR"/claude-microvm/vms/*/instance.json
 #  "egressPolicy":"open","context":null,"namespace":null,
 #  "sockets":{"qmp":…,"work":…,"agentHome":…,"guest":…},
 #  "slice":"claude_microvm.slice",
-#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null}}
+#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null,
+#           "net":…,"loopbackCanary":…}}
 ```
 
 `units` are the `systemctl --user` units the launch runs (see
 [Launch scope](#launch-scope)); `egress` is set only under
-`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host, and
-`scope` is null if the launch could not have one.
+`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host,
+`net` (passt) only under `open|monitor|alert`, and `loopbackCanary` only there
+without `HOST_LOOPBACK=1`; `scope` is null if the launch could not have one.
 
 The QMP socket gives full control of the VM, e.g.
 `echo '{"execute":"qmp_capabilities"}{"execute":"query-status"}' | socat - UNIX-CONNECT:<qmp.sock>`.
@@ -565,7 +561,7 @@ It is written just before the VM boots and completed when the launch ends:
 | `context` | the [`MICROVM_CONTEXT`](#per-launch-context) given: `path` (on the host), and `files` and `bytes` of the copy the guest reads; `null` without one |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
 | `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
-| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost` (`DIRENV_ALLOW=1`) |
+| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost`, always `false` since the launcher stopped evaluating dev shells on the host, kept so that readers of the record go on working |
 | `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget`/`hostLocal` counts from the audit log; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
 
 A record whose `ended` is still `null` after the launcher has gone is one whose
@@ -620,6 +616,8 @@ claude_microvm.slice
     claude_microvm-<id>-agent-home.service  virtiofsd for agent home
     claude_microvm-<id>-guest.service       virtiofsd for the read-only guest share
     claude_microvm-<id>-egress.service      the egress proxy or follower, when the policy runs one
+    claude_microvm-<id>-net.service         passt, the network, in open/monitor/alert
+    claude_microvm-<id>-loopback-canary.service  the host-loopback check's canary, ditto, unless HOST_LOOPBACK=1
 ```
 
 The scope holds the VM's processes, and the slice the whole launch, so each
@@ -830,8 +828,7 @@ The VM provides strong isolation from the host:
 
 Every launch prints a **session contract** before boot: project path and mount
 mode, agent home, the [guest share](#per-launch-instance-directory) and what
-this launch put in it, whether the dev shell evaluated the project's Nix code
-on the host, workspace guard, egress mode, which env vars reach the guest
+this launch put in it, workspace guard, egress mode, which env vars reach the guest
 (names only, never values), container state, resources, and the launch's ID
 with the command that stops it — so what a run can reach is
 visible while it is still cheap to stop. Each row carries a status dot (green:
@@ -849,17 +846,6 @@ marked `⚠`.
 
 A few things worth knowing before pointing this at code you don't trust:
 
-- **`DIRENV_ALLOW=1` evaluates the work directory's Nix code on the host.** The dev
-  shell cache runs `nix print-dev-env` (or `devenv print-dev-env`) against
-  `$WORK_DIR` *outside* the VM, before boot. Since the guest can write `/work`,
-  a `flake.nix` or `devenv.nix` modified during a session would be evaluated on
-  the host on the next launch — a guest-to-host path that needs no kernel bug.
-  The launcher therefore fences it: when the Nix files changed since the last
-  evaluation, it prompts before evaluating (and refuses in non-interactive
-  runs); `DIRENV_REEVAL=1` skips the prompt deliberately. A first-time
-  evaluation — your own fresh `DIRENV_ALLOW=1` — proceeds without one. Still:
-  don't combine `DIRENV_ALLOW=1` with a `WORK_DIR` whose contents you wouldn't
-  run on the host yourself.
 - **The guest can write workspace paths whose contents execute on the host
   later** — `.git/hooks`, `.git/config`, the hook directories and managers a
   `core.hooksPath` can point at (`.githooks`, `.husky`,
@@ -947,21 +933,13 @@ Copying a long line off the screen can still break it into several: the agent
 draws its own output row by row, and a terminal can only join back lines it
 wrapped itself.
 
-### Nix dev shell support
+### Nix dev shells
 
-If your project has a `flake.nix` dev shell or uses [devenv](https://devenv.sh/), set `DIRENV_ALLOW=1` to make those tools available inside the VM:
-
-```sh
-DIRENV_ALLOW=1 WORK_DIR=/path/to/project make claude.run
-```
-
-The dev shell environment is cached on the host and sourced on VM boot — no nix evaluation inside the guest:
-
-- **Flake projects** (`flake.nix`): cached via `nix print-dev-env`
-- **Flake-based devenv** (`flake.nix` + `devenv.nix`): cached via `nix print-dev-env --impure`
-- **devenv without a flake** (`devenv.nix`, as written by `devenv init`): cached via `devenv print-dev-env` (requires `devenv` on host PATH)
-
-The cache is invalidated automatically when `flake.nix`, `flake.lock`, `.devenv.flake.nix`, `devenv.nix`, `devenv.yaml`, or `devenv.lock` changes. If caching fails, check `~/.microvm-devshell.err` inside the VM for the error. A launch that finds nothing to cache, or that needs `devenv` when it is not on PATH, says so on the console.
+The launcher evaluates nothing of the project on the host. Inside the VM,
+`nix develop` builds the project's dev shell from its `flake.nix`, with the
+guest's own Nix and writable store. (`DIRENV_ALLOW`, which used to evaluate
+it on the host before boot, is gone: a guest could switch off the prompt that
+guarded it. A launch that still sets it is refused.)
 
 ### Custom CA certificates
 
@@ -993,7 +971,21 @@ By default the VM has unrestricted outbound access (`EGRESS_POLICY=open`).
 > only DNS to `10.0.2.3` still goes to the host's resolver, wherever it
 > listens. `HOST_LOOPBACK=1` turns the mapping back on, for a registry cache
 > or a model server on the host's loopback (see
-> [Registry mirrors](#registry-mirrors)). Services the host offers on other
+> [Registry mirrors](#registry-mirrors)). What keeps the mapping off is
+> `--no-map-gw` itself, with the passt that agent-vm pins, the one
+> `tests/passt-host-loopback.nix` runs. On top of that, each launch has a
+> tripwire for a regression on the machine it runs on: the launcher listens
+> on a free port of the host's loopback (a canary,
+> `claude_microvm-<id>-loopback-canary`, that accepts and closes), and the
+> guest tries to reach it through its gateway (`10.0.2.2` and `fec0::2`) at
+> boot, before the agent starts, once it has a route to both, for at most two
+> seconds. If it connects, or a route is still missing after 30 seconds, the
+> agent does not start, and the console names `HOST_LOOPBACK=1` as the way to
+> allow it on purpose (override with `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`).
+> It is a tripwire, not a proof: with no listener the probe would pass too,
+> so a canary that fails after it was up stops the launch. One killed
+> outright on the host (SIGKILL, the OOM killer) cannot, which no guest can
+> bring about. The session contract's `loopback` row says it is checked. Services the host offers on other
 > addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable, as from
 > any machine on the network. The sealed modes stay on slirp and close it
 > with `restrict=on`, and the guest checks the seal at boot (see
@@ -1287,8 +1279,8 @@ Inside the VM, `vm-work-diff` lists what the session changed (`--patch` for
 a unified diff), and anything worth keeping is copied to `/home/agent`, which
 remains a persistent host share. Two things to know: writes to `/work` cost
 VM memory in this mode (the upper layer is a tmpfs), and the host-side
-tooling that reads the project before boot (`DIRENV_ALLOW` caching, settings
-seeding) sees the pristine host state, as before.
+tooling that reads the project before boot (settings seeding) sees the
+pristine host state, as before.
 
 ### Extra environment variables
 
@@ -1356,6 +1348,14 @@ Rebuild with `make claude`.
 
 ### Environment variables
 
+The launcher checks every value before it starts anything, against
+`lib/settings.nix`, which this table is generated from. A value of the wrong
+form is refused: an integer out of range, a word not on the list, anything but
+`0` or `1` for an on/off setting. A setting that only some egress modes read
+gets a warning in the others. A budget or endpoints file, which would give no
+protection there, is refused.
+
+<!-- BEGIN settings-table: generated from lib/settings.nix; nix run .#settings-doc -- --write -->
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORK_DIR` | Host directory to mount at `/work` | Current directory |
@@ -1364,8 +1364,8 @@ Rebuild with `make claude`.
 | `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — |
 | `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
 | `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
-| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only — see [Per-launch context](#per-launch-context) | (none) |
-| `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found. At least 1 — see [Per-launch context](#per-launch-context) | `32` |
+| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state — see [Per-launch context](#per-launch-context) | (none) |
+| `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context) | `32` |
 | `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` |
 | `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) |
 | `VM_MEM` | VM memory in MB | `8192` |
@@ -1373,8 +1373,6 @@ Rebuild with `make claude`.
 | `VM_TIMEOUT` | Wall-clock limit on the VM, in seconds or with an `s`/`m`/`h` suffix: then the power button, `quit` after `VM_TIMEOUT_GRACE`, and exit status 124 — see [Wall-clock limit](#wall-clock-limit) | `0` (none) |
 | `VM_TIMEOUT_GRACE` | How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped | `60` |
 | `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) |
-| `DIRENV_ALLOW` | Set to `1` to load the project's dev shell (flake.nix or devenv) into the agent's environment | `0` |
-| `DIRENV_REEVAL` | Set to `1` to re-evaluate changed project Nix files on the host without the interactive prompt (see [Hardening notes](#hardening-notes)) | (prompt) |
 | `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) |
 | `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` |
 | `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) |
@@ -1387,7 +1385,8 @@ Rebuild with `make claude`.
 | `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — |
 | `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) |
 | `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` |
-| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
+| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Without it, each launch checks at boot that the guest cannot reach the host's loopback, and does not start the agent if it can. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
+| `HOST_LOOPBACK_PROBE_IGNORE` | Set inside the guest, through `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`: start the agent although the boot-time check reached the host's loopback (which `HOST_LOOPBACK=0` should have kept out of reach). For diagnosis; `HOST_LOOPBACK=1` is the deliberate way. See [Egress policy](#egress-policy) | (unset) |
 | `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) |
 | `EGRESS_ALLOWLIST` | Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce` | (none) |
 | `EGRESS_BUILTIN` | `0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy) | `1` |
@@ -1396,10 +1395,11 @@ Rebuild with `make claude`.
 | `API_BUDGET_TOKENS` | Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget) | (none) |
 | `EGRESS_ENDPOINTS` | JSON file of user-defined credentialed endpoints for `shadow`/`enforce` — a forge, a registry, an internal API: the credential stays with the proxy on the host, the guest gets `EGRESS_ENDPOINT_<NAME>_URL`, and `git: true` routes the forge's git URLs there. Refused in the other modes. See [User-defined endpoints](#user-defined-endpoints-egress_endpoints) | (none) |
 | `EGRESS_BUILTIN_TUNNEL` | `open` or `closed`: the `CONNECT` tunnel to the built-in model endpoints' hosts in `shadow`/`enforce`. Closed, a token of the guest's own reaches only the endpoint's paths and budget in `enforce` (`shadow` records the tunnel and lets it through). Unset, Claude's (`api.anthropic.com`) is closed and Gemini's and Codex's are open; `open` restores the tunnel, e.g. for claude.ai connectors. See [Sealed modes](#sealed-modes-shadow-and-enforce) | (per endpoint) |
-| `EGRESS_KEEP_PCAP` | Set to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
+| `EGRESS_KEEP_PCAP` | Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
 | `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` |
 | `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) |
 | `AGENTS_ARGS` | Extra arguments appended to the agent launch command. Use for one-shot prompts (e.g. `'-p "summarize this repo"'`) or to enable dangerous flags (e.g. `--dangerously-skip-permissions`). Re-parsed via `eval`, so quoting works. | (none) |
+<!-- END settings-table -->
 
 ### Pre-seeding agent settings
 

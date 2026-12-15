@@ -520,18 +520,6 @@ COPYEOF
         source ${instance.dir}/env
         set +a
       fi
-      if [ "''${DIRENV_ALLOW:-0}" = "1" ]; then
-        if [ -f ~/.microvm-devshell ] && [ -s ~/.microvm-devshell ]; then
-          echo "loading dev environment..."
-          _ORIG_PATH="$PATH"
-          source ~/.microvm-devshell 2>/dev/null || true
-          export PATH="$PATH:$_ORIG_PATH"
-          unset _ORIG_PATH
-        else
-          echo "warning: dev shell cache not found — ensure DIRENV_ALLOW=1 is set on host"
-          [ -f ~/.microvm-devshell.err ] && cat ~/.microvm-devshell.err
-        fi
-      fi
       # The agent runs once per VM, from the console's login shell, and
       # nothing else starts it: any interactive bash in the guest reads this
       # file — one the agent opens itself, or `bash -l` typed at the console —
@@ -562,6 +550,18 @@ COPYEOF
           echo "refusing to start ${cfg.name}. Launch with EGRESS_POLICY=open to run"
           echo "unrestricted on purpose, or EXTRA_ENV=EGRESS_SEAL_IGNORE=1 to override,"
           echo "and report this as a bug."
+          _microvm_refused=1
+        fi
+        # The unsealed modes keep the host's loopback out of the guest's reach
+        # (passt, --no-map-gw); the launcher's canary there must not answer
+        # (microvm-policy's host-loopback-probe). If it did, the session would
+        # reach every service on the host's loopback while the contract says
+        # it cannot: the same silent downgrade, refused the same way.
+        if [ -f /run/host-loopback-probe-failed ] && [ "''${HOST_LOOPBACK_PROBE_IGNORE:-0}" != "1" ]; then
+          cat /run/host-loopback-probe-failed
+          echo "refusing to start ${cfg.name}. Launch with HOST_LOOPBACK=1 to let the guest"
+          echo "reach the host's loopback on purpose, or EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1"
+          echo "to override, and report this as a bug."
           _microvm_refused=1
         fi
         if [ -n "$_microvm_refused" ]; then

@@ -66,7 +66,8 @@ rec {
   # The egress proxy runs for real (it needs no privileges and listens on
   # loopback), so a sealed launch gets its portfile and audit log; the
   # launcher's environment already holds what --setenv would pass.
-  case "$1" in */bin/egress-proxy)
+  # So does the host-loopback canary, which the launcher waits for on its port.
+  case "$1" in */bin/egress-proxy|*-host-loopback-canary)
     "$@" > "$LOG/$unit.log" 2>&1 </dev/null &
     echo $! > "$LOG/$unit.pid"
     exit 0 ;;

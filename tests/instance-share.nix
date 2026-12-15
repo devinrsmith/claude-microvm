@@ -577,7 +577,7 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   else bad "an unreadable copy reached the share"; cat $TMPDIR/ctxmodes/out >&2; ls -lR $TMPDIR/ctxmodes/boot/context >&2; fi
   for v in 0 abc -1; do
     launch ctxmax MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=$v
-    if [ "$(cat $TMPDIR/ctxmax/rc)" != 0 ] && grep -qF 'MICROVM_CONTEXT_MAX must be an integer of at least 1' $TMPDIR/ctxmax/out; then :
+    if [ "$(cat $TMPDIR/ctxmax/rc)" != 0 ] && grep -qF 'MICROVM_CONTEXT_MAX must be a positive integer (MiB)' $TMPDIR/ctxmax/out; then :
     else bad "MICROVM_CONTEXT_MAX=$v was not refused"; cat $TMPDIR/ctxmax/out >&2; fi
   done
 

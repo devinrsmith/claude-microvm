@@ -11,7 +11,7 @@
 #   - the contract and instance.json say which mode the launch ran in;
 #   - a launch sweeps what killed launchers left: dirs whose launch ID holds
 #     no instance lock, and only those;
-#   - it refuses AGENT_HOME, and DIRENV_ALLOW=1, before any daemon starts;
+#   - it refuses AGENT_HOME before any daemon starts;
 #   - the default, persistent, is what it was.
 { pkgs, lib, runner }:
 
@@ -104,7 +104,6 @@ pkgs.runCommand "agent-home-ephemeral" { nativeBuildInputs = [ pkgs.socat pkgs.s
     else bad "not refused as expected: $* (rc $(cat $TMPDIR/$n/rc))"; cat $TMPDIR/$n/out >&2; fi
   }
   refused with-home "unset AGENT_HOME" AGENT_HOME_MODE=ephemeral AGENT_HOME=$TMPDIR/elsewhere
-  refused with-direnv "DIRENV_ALLOW=1 cannot be combined" AGENT_HOME_MODE=ephemeral DIRENV_ALLOW=1
   refused bogus "AGENT_HOME_MODE must be persistent or ephemeral" AGENT_HOME_MODE=temp
   # The launcher's state inside the work share is the guest's to write.
   refused inside-work "is inside WORK_DIR" AGENT_HOME_MODE=ephemeral WORK_DIR=$TMPDIR
