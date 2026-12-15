@@ -39,6 +39,7 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   # --- a sealed launch ----------------------------------------------------------------
   HOLD=$TMPDIR/release
   mkdir -p $TMPDIR/rctx/sub; printf abcd > $TMPDIR/rctx/a.txt; printf xyz > $TMPDIR/rctx/sub/b.txt
+  printf q > "$TMPDIR/rctx/$(printf 'c\nd')"   # one file, though its name has a newline
   launch sealed MICROVM_CONTEXT=$TMPDIR/rctx LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_DENY=example.org \
     AGENT_HOME_MODE=ephemeral WORKSPACE_MODE=ephemeral WORKSPACE_GUARD=1 VM_TIMEOUT=1h VM_MEM=6144 \
     ANTHROPIC_API_KEY=sk-secret-value EXTRA_ENV=FOO=bar-secret,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 HOLD=$HOLD &
@@ -52,7 +53,7 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
       && [ "$(jq -r .resources.memMiB $B)" = 6144 ] \
       && ok "it records the workspace, agent home, timeout and resources the launch ran with" \
       || bad "workspace/home/timeout/resources: $(jq -c '{workspace, agentHome, timeout, resources}' $B)"
-    [ "$(jq -c .context $B)" = "{\"path\":\"$TMPDIR/rctx\",\"files\":2,\"bytes\":7}" ] \
+    [ "$(jq -c .context $B)" = "{\"path\":\"$TMPDIR/rctx\",\"files\":3,\"bytes\":8}" ] \
       && ok "it records the context: its host path, and the files and bytes of the copy" \
       || bad "context in the record: $(jq -c .context $B)"
     E=$(jq -c .egress $B)

@@ -42,9 +42,10 @@
         _row "guest share" ok "this launch only → /run/microvm, read-only to the guest"
         _cont "$_GUEST_HOLDS; removed when the launch ends"
         # The context is what sets this launch apart from others like it, so
-        # where it came from and how much of it there is are shown.
+        # where it came from and how much of it there is are shown. Files are
+        # counted one character each, so a name with a newline in it is one.
         if [ -n "$CONTEXT" ]; then
-          _CONTEXT_FILES="$(find "$INSTANCE_GUEST/context" -type f | wc -l)"
+          _CONTEXT_FILES="$(find "$INSTANCE_GUEST/context" -type f -printf x | wc -c)"
           _CONTEXT_SIZE="$(du -sh "$INSTANCE_GUEST/context" | cut -f1)"
           _cont "context: $(_tilde "$CONTEXT") → /run/microvm/context ($_CONTEXT_FILES file$([ "$_CONTEXT_FILES" = 1 ] || echo s), $_CONTEXT_SIZE)"
         else
@@ -231,7 +232,7 @@
           # What the guest was handed as context: the host path and what the copy holds.
           _REC_CONTEXT_FILES=0; _REC_CONTEXT_BYTES=0
           if [ -n "$CONTEXT" ]; then
-            _REC_CONTEXT_FILES="$(find "$INSTANCE_GUEST/context" -type f | wc -l)"
+            _REC_CONTEXT_FILES="$(find "$INSTANCE_GUEST/context" -type f -printf x | wc -c)"
             _REC_CONTEXT_BYTES="$(find "$INSTANCE_GUEST/context" -type f -printf '%s\n' | @av:gawk@/bin/awk '{ s += $1 } END { print s + 0 }')"
           fi
           _RECORD_JSON="$(@av:jq@/bin/jq -cn \

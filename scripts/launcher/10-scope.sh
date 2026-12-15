@@ -254,8 +254,8 @@
           # and VM_STORE_SIZE are, checked with the settings above), refused
           # with the size found, before anything is copied. What the source
           # takes on disk, so a tree of many small files counts as it will in
-          # memory.
-          _CONTEXT_MAX="$MICROVM_CONTEXT_MAX"
+          # memory. 10#: the value is a decimal whatever zeros it starts with.
+          _CONTEXT_MAX=$((10#$MICROVM_CONTEXT_MAX))
           _CONTEXT_KIB="$(du -sk -- "$CONTEXT" | cut -f1)"
           if [ "$_CONTEXT_KIB" -gt $((_CONTEXT_MAX * 1024)) ]; then
             echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT takes $(((_CONTEXT_KIB + 1023) / 1024)) MiB; the limit is $_CONTEXT_MAX MiB (MICROVM_CONTEXT_MAX)." >&2

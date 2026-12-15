@@ -581,6 +581,19 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
     else bad "MICROVM_CONTEXT_MAX=$v was not refused"; cat $TMPDIR/ctxmax/out >&2; fi
   done
 
+  # --- the review of the copy ---
+  # A limit of 010 is ten, not octal eight: a 9 MiB context is under it.
+  mkdir -p $TMPDIR/ctx-nine; head -c 9437184 /dev/zero > $TMPDIR/ctx-nine/data
+  launch ctxoct MICROVM_CONTEXT=$TMPDIR/ctx-nine MICROVM_CONTEXT_MAX=010
+  [ "$(cat $TMPDIR/ctxoct/rc)" = 0 ] && [ "$(stat -c %s $TMPDIR/ctxoct/boot/context/data)" = 9437184 ] \
+    && ok "MICROVM_CONTEXT_MAX=010 is ten MiB, not octal eight" || { bad "MICROVM_CONTEXT_MAX=010 refused a 9 MiB context"; cat $TMPDIR/ctxoct/out >&2; }
+
+  # A file named with a newline is one file, in the contract and in the record.
+  mkdir -p $TMPDIR/ctx-nl; echo x > "$TMPDIR/ctx-nl/$(printf 'a\nb')"
+  launch ctxnl MICROVM_CONTEXT=$TMPDIR/ctx-nl
+  grep -qF -- '(1 file,' $TMPDIR/ctxnl/out && [ "$(cat $TMPDIR/ctxnl/rc)" = 0 ] \
+    && ok "a file name with a newline is counted once" || { bad "newline file counted wrongly"; grep -F context $TMPDIR/ctxnl/out >&2; }
+
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3
   [ "$(cat $TMPDIR/crash/rc)" = 3 ] && gone \
