@@ -1,6 +1,6 @@
-# The netdev each EGRESS_POLICY gets (flake.nix, "Network (passt)"), with the
-# built launcher run for real and systemd and QEMU stubbed
-# (tests/lib/stubbed-launcher.nix):
+# The netdev each EGRESS_POLICY gets (scripts/launcher/40-daemons.sh,
+# "Network (passt)"), with the built launcher run for real and systemd and
+# QEMU stubbed (tests/lib/stubbed-launcher.nix):
 #
 #   - open, monitor and alert run on passt: the launcher starts it as a unit
 #     of the launch, bound to its scope, with --one-off, slirp's addresses

@@ -1,4 +1,5 @@
-# The launch scope (flake.nix, "Launch scope"), against a real systemd --user.
+# The launch scope (scripts/launcher/10-scope.sh, "Launch scope"), against a
+# real systemd --user.
 #
 # tests/instance-share.nix checks, with systemd-run stubbed, that the launcher
 # asks for a scope and binds its daemons to it. Whether that does anything is

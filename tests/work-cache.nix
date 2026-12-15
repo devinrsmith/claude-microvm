@@ -1,5 +1,5 @@
-# Test for WORK_CACHE (flake.nix, host-side runner): a bad value is refused
-# before the launcher touches the host, and the value reaches the /work
+# Test for WORK_CACHE (scripts/launcher/, host-side runner): a bad value is
+# refused before the launcher touches the host, and the value reaches the /work
 # virtiofsd — and only that one, since the agent-home share keeps the default.
 { pkgs, lib, runner }:
 

@@ -1,13 +1,14 @@
-# Behavioural test for the AGENT_SETTINGS pre-seed (flake.nix, host-side
-# runner). The knob's value is its semantics — seed-not-sync, in-VM edits
-# surviving, host changes winning, loud refusal of bad input — and every one of
-# those is a runtime behaviour of the generated shell, invisible to eval-level
-# assertions.
+# Behavioural test for the AGENT_SETTINGS pre-seed (host-side runner,
+# scripts/launcher/optional/settings-seed.sh). The knob's value is its
+# semantics — seed-not-sync, in-VM edits surviving, host changes winning, loud
+# refusal of bad input — and every one of those is a runtime behaviour of the
+# generated shell, invisible to eval-level assertions.
 #
 # The region is extracted from the *built* claude runner rather than from
-# flake.nix, so the Nix-to-shell escaping is covered. Only the claude runner is
-# used: the settingsFile == null branch is a two-line warning, and exercising
-# it would pull a second full VM closure into this check to grep one string.
+# scripts/launcher/, so its placeholders are filled as in a launch. Only the
+# claude runner is used: the settingsFile == null branch is a two-line
+# warning, and exercising it would pull a second full VM closure into this
+# check to grep one string.
 { pkgs, lib, runner }:
 
 pkgs.runCommand "settings-seed" { } ''
