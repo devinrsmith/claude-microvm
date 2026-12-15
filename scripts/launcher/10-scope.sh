@@ -225,6 +225,30 @@
             echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT does not exist" >&2
             exit 1
           fi
+          # Where the path is, not only where it leads. Under a directory the
+          # guest can write, the guest can put a symlink in the path's place
+          # between launches, and the resolved path is then wherever it
+          # pointed (~/.ssh, say), which passes every check on its own: so
+          # the path as given and the path resolved must be in the same
+          # directory. Compared against each directory both as named and as
+          # resolved.
+          _CTX_GIVEN="$(realpath -sm -- "$MICROVM_CONTEXT")"
+          _CTX_WRITABLE=("${WORK_DIR:-$(pwd)}" "${XDG_DATA_HOME:-$HOME/.local/share}/@av:dataDirName@")
+          if [ -n "${AGENT_HOME:-}" ]; then _CTX_WRITABLE+=("$AGENT_HOME"); fi
+          for _v in @av:writableShareVars@; do
+            if [ -n "${!_v:-}" ]; then _CTX_WRITABLE+=("${!_v}"); fi
+          done
+          for _g in "${_CTX_WRITABLE[@]}"; do
+            _gr="$(realpath -m -- "$_g")"
+            _gl="$(realpath -sm -- "$_g")"
+            case "$_CTX_GIVEN/" in "${_gr%/}"/*|"${_gl%/}"/*)
+              case "$CONTEXT/" in "${_gr%/}"/*) ;; *)
+                echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT is under $_g, which the guest can write, but resolves to $CONTEXT, outside it" >&2
+                echo "       (a symlink there is the guest's to place); name the real path." >&2
+                exit 1 ;;
+              esac ;;
+            esac
+          done
           if [ -d "$CONTEXT" ]; then
             # head ends each listing early; `|| true` keeps find's SIGPIPE from
             # failing the assignment under pipefail.

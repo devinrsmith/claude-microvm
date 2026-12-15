@@ -70,7 +70,7 @@ let
     { name = "MICROVM_CONTEXT"; type = "path"; check = "launcher"; sources = "project-path";
       docDefault = "(none)";
       help = "A host file or directory copied, read-only, to /run/microvm/context for this launch alone.";
-      doc = "Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state — see [Per-launch context](#per-launch-context)"; }
+      doc = "Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state, and under a directory the guest can write it must stay there once resolved — see [Per-launch context](#per-launch-context)"; }
     { name = "MICROVM_CONTEXT_MAX"; type = "int"; min = 1; unit = "MiB"; default = "32"; sources = "any";
       help = "The most a MICROVM_CONTEXT may take, in MiB.";
       doc = "Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context)"; }

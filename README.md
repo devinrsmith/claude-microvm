@@ -804,6 +804,12 @@ prompt.md  task.json
   directory as entered once (`cd -P`, checked to be where the path resolved),
   so an ancestor swapped for a symlink meanwhile is not followed; hardlinks
   stay hardlinks within the copy, so it takes what the limit measured.
+- **Where the path is.** A path under a directory the guest can write
+  (`WORK_DIR`, the agent home, the data directory, a writable share) must
+  resolve to somewhere under it too. Otherwise a symlink the guest left in
+  its place — to `~/.ssh`, say, which holds nothing of the launcher's and
+  only regular files — would be followed by the next launch. Name the real
+  path.
 - **Not the launcher's own state.** The context may not be, contain or lie in
   what the launcher keeps: the runtime roots (every running launch's env file,
   API keys included), the data directory (every agent home, sign-ins included),
@@ -1367,7 +1373,7 @@ protection there, is refused.
 | `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — |
 | `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
 | `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
-| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state — see [Per-launch context](#per-launch-context) | (none) |
+| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state, and under a directory the guest can write it must stay there once resolved — see [Per-launch context](#per-launch-context) | (none) |
 | `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context) | `32` |
 | `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` |
 | `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) |

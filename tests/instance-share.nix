@@ -643,6 +643,28 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
     rm -f $TMPDIR/anc; mv $TMPDIR/anc.orig $TMPDIR/anc
   done
 
+  # Under a directory the guest can write, the path as given and as resolved must be
+  # in it together: the guest can leave a symlink in the path's place for the next
+  # launch to follow to the host's files, which pass every other check.
+  mkdir -p $WORK_DIR/realctx; echo fine > $WORK_DIR/realctx/prompt.md
+  ln -s $TMPDIR/hostonly $WORK_DIR/ctxlink; ln -s $TMPDIR/hostonly $WORK_DIR/up
+  ln -s $TMPDIR/hostonly $AGENT_HOME/ctxlink
+  refused=0
+  for p in $WORK_DIR/ctxlink $WORK_DIR/up/inner $AGENT_HOME/ctxlink; do
+    launch ctxwr MICROVM_CONTEXT=$p
+    if [ "$(cat $TMPDIR/ctxwr/rc)" != 0 ] && grep -qF 'which the guest can write' $TMPDIR/ctxwr/out \
+       && [ -z "$(find $TMPDIR/ctxwr -name '*.args')" ]; then refused=$((refused + 1))
+    else bad "MICROVM_CONTEXT=$p (a symlink out of a guest-writable directory) was not refused"; cat $TMPDIR/ctxwr/out >&2; fi
+  done
+  [ $refused = 3 ] && ok "a context under a guest-writable directory that resolves out of it is refused, through the path or an ancestor"
+  ln -s $WORK_DIR/realctx $WORK_DIR/alias
+  launch ctxok1 MICROVM_CONTEXT=$WORK_DIR/realctx
+  launch ctxok2 MICROVM_CONTEXT=$WORK_DIR/alias
+  [ "$(cat $TMPDIR/ctxok1/rc)" = 0 ] && [ "$(cat $TMPDIR/ctxok2/rc)" = 0 ] \
+    && [ "$(cat $TMPDIR/ctxok2/boot/context/prompt.md)" = fine ] \
+    && ok "...while a path that stays inside it, a symlink within it included, is taken" || { bad "a context inside the work dir was refused"; cat $TMPDIR/ctxok1/out $TMPDIR/ctxok2/out >&2; }
+  rm -rf $WORK_DIR/realctx $WORK_DIR/ctxlink $WORK_DIR/up $WORK_DIR/alias $AGENT_HOME/ctxlink
+
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3
   [ "$(cat $TMPDIR/crash/rc)" = 3 ] && gone \
