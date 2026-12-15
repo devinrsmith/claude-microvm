@@ -1,50 +1,6 @@
-        set -euo pipefail
-        # --- Launch record (LAUNCH_RECORD): where it may go ---
-        # What this launch ran with, as JSON, for whatever drove it — written
-        # just before boot, completed at exit; see README "Launch record".
-        # Checked first of all, before anything else can refuse to start,
-        # because an earlier launch's record at the path is removed here: a
-        # launch that never boots must not leave the last one's standing for
-        # its own. And checked before that removal, so a path that is refused
-        # loses nothing. Paths are compared canonical (-m: nothing need exist
-        # yet), so a symlinked parent is followed to where the file would be.
-        #
-        # Evidence, so nowhere the guest can write — the work share, this
-        # launcher's state, agent home, a writable share — and in a directory
-        # only this user can write, so no one else can swap the file or plant
-        # one in its place.
-        _RECORD=""
-        if [ -n "${LAUNCH_RECORD:-}" ]; then
-          _RECORD="$(realpath -m "$LAUNCH_RECORD")"
-          _GUEST_WRITES=("$(realpath -m "${WORK_DIR:-$(pwd)}")" "$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/@av:dataDirName@")")
-          if [ -n "${AGENT_HOME:-}" ]; then _GUEST_WRITES+=("$(realpath -m "$AGENT_HOME")"); fi
-          for _v in @av:writableShareVars@; do
-            if [ -n "${!_v:-}" ]; then _GUEST_WRITES+=("$(realpath -m "${!_v}")"); fi
-          done
-          for _g in "${_GUEST_WRITES[@]}"; do
-            case "$_RECORD" in "${_g%/}"/*)
-              echo "error: LAUNCH_RECORD=$LAUNCH_RECORD is inside $_g, which the guest can write" >&2
-              exit 1 ;;
-            esac
-          done
-          _RECORD_DIR="$(dirname "$_RECORD")"
-          if [ ! -d "$_RECORD_DIR" ]; then
-            echo "error: LAUNCH_RECORD=$LAUNCH_RECORD: $_RECORD_DIR is not a directory" >&2
-            exit 1
-          fi
-          if [ -z "$(find "$_RECORD_DIR" -maxdepth 0 -user "$(id -u)" ! -perm /022)" ]; then
-            echo "error: LAUNCH_RECORD=$LAUNCH_RECORD: $_RECORD_DIR must be yours and writable by no one else" >&2
-            exit 1
-          fi
-          if [ -L "$LAUNCH_RECORD" ] || { [ -e "$_RECORD" ] && [ ! -f "$_RECORD" ]; }; then
-            echo "error: LAUNCH_RECORD=$LAUNCH_RECORD is not a regular file" >&2
-            exit 1
-          fi
-          if ! rm -f "$_RECORD" 2>/dev/null; then
-            echo "error: cannot write LAUNCH_RECORD=$LAUNCH_RECORD: the earlier record cannot be removed" >&2
-            exit 1
-          fi
-        fi
+        # The launch record's path, checked and an earlier record removed
+        # (05-config.sh): a no-op if the config loader has done it already.
+        _record_reset
         WORK="$(realpath "${WORK_DIR:-$(pwd)}")"
         # --- Name ---
         # What this launch is called where people see it: QEMU's -name and the
@@ -202,7 +158,7 @@
         # lib/settings.nix: unset ones get their defaults here. What the
         # schema cannot say (paths, files, formats of their own, settings that
         # must or must not go together) is checked below, by hand.
-        @av:settingsChecks@
+        _settings_checks
         # --- Context ---
         # MICROVM_CONTEXT is data the host hands this one launch — a prompt, a
         # task description, structured input — for its guest alone to find,

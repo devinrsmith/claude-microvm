@@ -20,16 +20,25 @@
 #   modes    { "in" = [ policies ]; outside = "error" | "warn"; why; }: the
 #            EGRESS_POLICY values that read it; set outside them, an error or
 #            a warning that it is ignored
-#   sources  where a value may come from once config files exist (part 2):
+#   sources  where a value may come from (scripts/launcher/05-config.sh):
 #              any              every layer, the project file too, behind
 #                               its trust check
 #              project-path     the project file only with a path inside
-#                               the project (it hands the guest a host path)
+#                               the project (it hands the guest a host path;
+#                               a file's content is part of what is trusted)
 #              project-literal  the project file only with literal values
 #                               (EXTRA_ENV: a bare name forwards a host
 #                               variable)
 #              not-project      never the project file: it reaches host data,
 #                               runs host code or holds a secret
+#   append   true for a comma-separated value: in a config file, the key may
+#            be repeated, one entry per line, and the lines are joined
+#            (type list implies it)
+#   snapshotDir  true for a path that may be a directory of files that are
+#            policy (CA certificates): trusting the project file covers its
+#            files, and the launch uses the trusted copies
+#   guest    true for a variable the guest reads, set through EXTRA_ENV; a
+#            config file refuses it under its own name
 #   check    "schema" (the default: the generated check is the whole check)
 #            or "launcher" (the launcher checks it by hand, being a path, a
 #            file or a format of its own; only modes are generated for it)
@@ -117,7 +126,7 @@ let
       docDefault = "`${toString defaultCriSize}` (${toString (defaultCriSize / 1024)} GiB)";
       help = "The cap on the container storage disk, in MiB; 0 runs without it.";
       doc = "Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support)"; }
-    { name = "REGISTRY_MIRRORS"; type = "string"; check = "launcher"; sources = "any";
+    { name = "REGISTRY_MIRRORS"; type = "string"; append = true; check = "launcher"; sources = "any";
       modes = { "in" = unsealed; outside = "warn"; why = "the seal blocks direct connections, so pulls go through the egress proxy"; };
       docDefault = "(none)";
       help = "Registry mirrors for the container runtimes, <registry>=<url>, comma-separated.";
@@ -144,7 +153,7 @@ let
       docDefault = "—";
       help = "The API key for Codex CLI and Pi.";
       doc = "API key for Codex CLI (codex flavor) and Pi (pi flavor)"; }
-    { name = "EXTRA_CA_CERTS"; type = "path"; check = "launcher"; sources = "project-path";
+    { name = "EXTRA_CA_CERTS"; type = "path"; check = "launcher"; sources = "project-path"; snapshotDir = true;
       docDefault = "(system CAs only)";
       help = "A PEM file or directory of CA certificates the guest trusts.";
       doc = "Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM"; }
@@ -159,7 +168,7 @@ let
       docDefault = "(unset)";
       help = "In the guest (EXTRA_ENV): start the agent although the boot check reached the host's loopback.";
       doc = "Set inside the guest, through `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`: start the agent although the boot-time check reached the host's loopback (which `HOST_LOOPBACK=0` should have kept out of reach). For diagnosis; `HOST_LOOPBACK=1` is the deliberate way. See [Egress policy](#egress-policy)"; }
-    { name = "EGRESS_ALLOW"; type = "string"; check = "launcher"; sources = "any";
+    { name = "EGRESS_ALLOW"; type = "string"; append = true; check = "launcher"; sources = "any";
       modes = { "in" = observed; outside = "warn"; };
       docDefault = "(none)";
       help = "Extra allowlist domains, comma-separated.";
@@ -173,7 +182,7 @@ let
       modes = { "in" = observed; outside = "warn"; };
       help = "0 leaves the built-in allowlists out.";
       doc = "`0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy)"; }
-    { name = "EGRESS_DENY"; type = "string"; check = "launcher"; sources = "any";
+    { name = "EGRESS_DENY"; type = "string"; append = true; check = "launcher"; sources = "any";
       modes = { "in" = observed; outside = "warn"; };
       docDefault = "(none)";
       help = "Allowlist domains to remove, comma-separated.";
@@ -188,7 +197,7 @@ let
       docDefault = "(none)";
       help = "The tokens the session may spend on each model endpoint (Anthropic's API only).";
       doc = "Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget)"; }
-    { name = "EGRESS_ENDPOINTS"; type = "file"; check = "launcher"; sources = "project-path";
+    { name = "EGRESS_ENDPOINTS"; type = "file"; check = "launcher"; sources = "not-project";
       modes = { "in" = sealed; outside = "error"; why = "the egress proxy is what holds the credentials and applies the rules"; };
       docDefault = "(none)";
       help = "A JSON file of credentialed endpoints the proxy serves.";
@@ -208,7 +217,7 @@ let
       docDefault = "`4096`";
       help = "The bytes captured per packet.";
       doc = "Captured bytes per packet in `monitor`/`alert`"; }
-    { name = "EXTRA_ENV"; type = "string"; check = "launcher"; sources = "project-literal";
+    { name = "EXTRA_ENV"; type = "string"; append = true; check = "launcher"; sources = "project-literal";
       docDefault = "(none)";
       help = "Variables for the guest, comma-separated: FOO=bar, or a bare FOO for the host's.";
       doc = "Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line)."; }
@@ -307,11 +316,41 @@ let
       # --- end of the generated settings checks ---
     '';
 
+  # --- The config files' tables -------------------------------------------
+
+  # What the launcher's config loader (scripts/launcher/05-config.sh) knows
+  # of each setting, as bash: the names in schema order (a share's variable
+  # in place of SHARE_<NAME>), where each may come from, and its kind:
+  # secret, append (comma-joined lines), path, file, guest, or plain.
+  # And the settings whose value may be a directory of files that are
+  # policy (snapshotDir): trusting the project file covers those files.
+  config = { skip ? [ ], shareVars ? [ ] }:
+    let
+      mine = lib.filter (s: !(lib.elem s.name skip)) settings;
+      all = lib.concatMap (s: if s.name == "SHARE_<NAME>" then map (v: s // { name = v; }) shareVars else [ s ]) mine;
+      kind = s:
+        if s.guest or false then "guest"
+        else if s.type == "secret" then "secret"
+        else if s.type == "list" || (s.append or false) then "append"
+        else if lib.elem s.type [ "path" "file" ] then s.type
+        else "plain";
+    in ''
+      _CFG_NAMES=(${lib.concatMapStringsSep " " (s: s.name) all})
+      declare -A _CFG_SRC=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${s.sources}") all})
+      declare -A _CFG_KIND=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${kind s}") all})
+      _CFG_SNAPDIRS=${q (lib.concatMapStringsSep " " (s: s.name) (lib.filter (s: s.snapshotDir or false) all))}
+      _CFG_RESERVED=${q (lib.concatStringsSep " " reservedGuestKeys)}'';
+
+  # The guest's policy state: the launcher writes these keys into the env
+  # file the guest reads, and EXTRA_ENV, written after them, would override
+  # them unseen (the session contract shows what the launcher set). So an
+  # EXTRA_ENV entry that names one is refused.
+  reservedGuestKeys = [ "EGRESS_POLICY" "EGRESS_PROXY_ADDR" "EGRESS_SEAL_PROBE" "HOST_LOOPBACK_PROBE" "WORKSPACE_MODE" "WORKSPACE_GUARD" ];
+
   # --- The README table -----------------------------------------------------
 
   # sourceText says, for each value of sources, what a project's own config
-  # file may set; the table gains that column with the config files
-  # (part 2), which do not exist yet.
+  # file (.agent-vm.conf) may set.
   cell = s: lib.replaceStrings [ "|" "\n" ] [ "\\|" " " ] s;
   sourceText = {
     any = "yes";
@@ -324,11 +363,11 @@ let
     else if s ? default then "`${s.default}`"
     else "(none)";
   table = lib.concatStrings ([
-    "| Variable | Description | Default |\n"
-    "|----------|-------------|---------|\n"
-  ] ++ map (s: "| `${s.name}` | ${cell s.doc} | ${cell (defaultText s)} |\n") settings);
+    "| Variable | Description | Default | In `.agent-vm.conf` |\n"
+    "|----------|-------------|---------|---------------------|\n"
+  ] ++ map (s: "| `${s.name}` | ${cell s.doc} | ${cell (defaultText s)} | ${if s.guest or false then "through `EXTRA_ENV`" else sourceText.${s.sources}} |\n") settings);
 
 in
 assert lib.all (s: lib.hasAttr s.sources sourceText) settings;
 assert lib.all (s: !(s ? modes) || lib.elem s.modes.outside [ "error" "warn" ]) settings;
-{ inherit settings checks table; }
+{ inherit settings checks config reservedGuestKeys table; }
