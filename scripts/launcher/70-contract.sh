@@ -151,6 +151,13 @@
         if [ -n "$_CONTRACT_EXTRA" ]; then
           _row "extra env" warn "${_CONTRACT_EXTRA# } (EXTRA_ENV, values not shown)"
         fi
+        # A host variable named like the agent's own settings, which the
+        # guest does not get: exported on the host, it does nothing.
+        _UNFORWARDED="$(_cfg_unforwarded "$_CONTRACT_EXTRA")"
+        if [ -n "$_UNFORWARDED" ]; then
+          _row "host env" warn "${_UNFORWARDED// /, }: set on the host, not passed to the guest"
+          _hint "EXTRA_ENV=<name> forwards one"
+        fi
         if [ "$CRI_ATTACH" -eq 1 ]; then
           if [ -n "${ENABLE_CRI:-}" ]; then
             _row containers "" "$ENABLE_CRI — storage disk attached, ${CRI_STORAGE_SIZE} MiB cap at creation"
@@ -169,6 +176,15 @@
         _row resources "" "${VM_MEM} MiB RAM · $VM_VCPU vCPUs@av:storeResources@"
         if [ "$_TIMEOUT_S" -gt 0 ]; then
           _cont "wall-clock limit $VM_TIMEOUT: then the power button, and quit $VM_TIMEOUT_GRACE later"
+        fi
+        # Where the settings that are not defaults came from (05-config.sh).
+        _CFG_LINES="$(_cfg_contract)"
+        if [ -n "$_CFG_LINES" ]; then
+          _first=1
+          while IFS= read -r _l; do
+            if [ "$_first" = 1 ]; then _row settings "" "$_l"; _first=0; else _cont "$_l"; fi
+          done <<< "$_CFG_LINES"
+          _hint "--show-config lists every setting, its value and where it came from"
         fi
         # The handle on this launch from outside the VM: its units, its slice,
         # its journal tag and its instance dir all carry the ID.
@@ -233,6 +249,8 @@
             --arg builtinTunnel "${EGRESS_BUILTIN_TUNNEL:-}" \
             --argjson userEndpoints "$(@av:jq@/bin/jq -c 'map({name, prefix: ("/" + .name), upstream, allowedPaths: .rules, usage: null, tunnel, builtin: false, credential, git})' <<< "$_EGRESS_USER_EPS")" \
             --argjson keys "$(_words "$_CONTRACT_KEYS")" --argjson extraEnv "$(_words "$_CONTRACT_EXTRA")" \
+            --arg userFile "$_CFG_USER_USED" --arg projectFile "$_CFG_PROJECT" --arg projectSha "$_CFG_PROJECT_SHA" \
+            --argjson origins "$(_cfg_origins_json)" \
             '{version: 1, id: $id, flavor: $flavor, booted: $booted,
               workspace: {dir: $work, mode: $workspaceMode, guard: ($guard == "1")},
               agentHome: {dir: $agentHome, mode: $agentHomeMode},
@@ -247,6 +265,9 @@
                                    else {maxRequests: ($budgetRequests | tonumber? // null), maxTokens: ($budgetTokens | tonumber? // null)} end),
                        endpoints: (if ($policy == "shadow" or $policy == "enforce") then ($endpoints | map(if $builtinTunnel != "" then .tunnel = $builtinTunnel else . end)) + $userEndpoints else [] end)},
               env: {apiKeys: $keys, extraEnv: $extraEnv, devShellFromHost: false},
+              config: {userFile: (if $userFile == "" then null else $userFile end),
+                       projectFile: (if $projectFile == "" then null else {path: $projectFile, sha256: $projectSha} end),
+                       origins: $origins},
               ended: null}')"
           # Evidence the launch cannot give is a launch that should not run.
           if ! _record_write "$_RECORD_JSON"; then

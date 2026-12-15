@@ -297,6 +297,7 @@
           # claude-vm.shares, in a fixed order the bash arrays below share.
           sharesList = lib.imap0 (i: s: s // { idx = i; var = "SHARE_" + lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] s.name); })
             (lib.mapAttrsToList (name: s: s // { inherit name; }) shares);
+          settingsLib = import ./lib/settings.nix { inherit lib defaultMem defaultVcpu defaultCriSize defaultStoreSize; };
           shareArray = f: "(${lib.concatMapStringsSep " " (s: lib.escapeShellArg (f s)) sharesList})";
           egressGuestEnv = lib.concatMapStringsSep "\n" (ep: ''
             echo "${ep.baseUrlVar}=http://${egressGuestAddr}${ep.prefix}" >> "$INSTANCE_ENV"
@@ -312,6 +313,7 @@
           optional = file: values:
             lib.removeSuffix "\n" (fillPlaceholders file [ ./scripts/launcher/optional/${file} ] values);
           launcher = pkgs.writeShellScriptBin "microvm-run" (fillPlaceholders "scripts/launcher" [
+            ./scripts/launcher/05-config.sh
             ./scripts/launcher/10-scope.sh
             ./scripts/launcher/20-egress-checks.sh
             ./scripts/launcher/30-instance.sh
@@ -323,6 +325,7 @@
           ] {
             # Tools, by package name.
             coreutils = "${pkgs.coreutils}";
+            diffutils = "${pkgs.diffutils}";
             gawk = "${pkgs.gawk}";
             gnugrep = "${pkgs.gnugrep}";
             gnused = "${pkgs.gnused}";
@@ -349,8 +352,13 @@
             defaultMem = toString defaultMem;
             defaultVcpu = toString defaultVcpu;
             defaultCriSize = toString defaultCriSize;
-            settingsChecks = (import ./lib/settings.nix { inherit lib defaultMem defaultVcpu defaultCriSize defaultStoreSize; }).checks {
+            settingsChecks = settingsLib.checks {
               skip = lib.optional (!storeDiskBacked) "VM_STORE_SIZE";
+            };
+            # The config files' view of the same settings (05-config.sh).
+            configTables = settingsLib.config {
+              skip = lib.optional (!storeDiskBacked) "VM_STORE_SIZE";
+              shareVars = map (s: s.var) sharesList;
             };
             settingsSeed = if settingsFile != null then optional "settings-seed.sh" {
               inherit settingsFile;
@@ -379,6 +387,7 @@
             shareReadOnly = shareArray (s: if s.readOnly then "1" else "0");
             shareMountPoints = shareArray (s: s.mountPoint);
             writableShareVars = lib.concatMapStringsSep " " (s: s.var) (lib.filter (s: !s.readOnly) sharesList);
+            allShareVars = lib.concatMapStringsSep " " (s: s.var) sharesList;
             shareSockSedArgs = lib.concatMapStrings (s: ''-e "s|${hostname}-virtiofs-share-${s.name}.sock|''${_SHARE_SOCK[${toString s.idx}]}|g"
             '') sharesList;
 
@@ -569,6 +578,12 @@
       checks = forSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
         module-hardening = import ./tests/module-hardening.nix { inherit pkgs; };
         settings-checks = import ./tests/settings-checks.nix {
+          inherit pkgs;
+          runner = self.packages.${system}.claude;
+        };
+        # The config files and the project file's trust, through
+        # --show-config (scripts/launcher/05-config.sh).
+        config-files = import ./tests/config-files.nix {
           inherit pkgs;
           runner = self.packages.${system}.claude;
         };

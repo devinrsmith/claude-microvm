@@ -9,7 +9,7 @@ let
   # Not settings: what any program may read from its host, and the
   # launcher's own variables that it also reads with a fallback.
   allowed = pkgs.writeText "allowed-names" (lib.concatMapStrings (n: n + "\n") [
-    "NO_COLOR" "XDG_DATA_HOME" "XDG_RUNTIME_DIR" "NAMESPACE"
+    "NO_COLOR" "XDG_DATA_HOME" "XDG_RUNTIME_DIR" "XDG_CONFIG_HOME" "XDG_STATE_HOME" "NAMESPACE"
     # Removed settings, read only to refuse a launch that still sets them.
     "DIRENV_ALLOW" "DIRENV_REEVAL"
   ]);
