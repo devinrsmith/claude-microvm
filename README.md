@@ -800,7 +800,10 @@ prompt.md  task.json
   own filesystem.) The path itself may be a symlink; it is resolved. The same
   is judged again on the copy, which only the launcher writes, just before the
   guest share is exported, so a path that changes while the launch starts is
-  refused too, not handed over as it then was.
+  refused too, not handed over as it then was. The copy is read from the
+  directory as entered once (`cd -P`, checked to be where the path resolved),
+  so an ancestor swapped for a symlink meanwhile is not followed; hardlinks
+  stay hardlinks within the copy, so it takes what the limit measured.
 - **Not the launcher's own state.** The context may not be, contain or lie in
   what the launcher keeps: the runtime roots (every running launch's env file,
   API keys included), the data directory (every agent home, sign-ins included),

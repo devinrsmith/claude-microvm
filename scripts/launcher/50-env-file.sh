@@ -163,13 +163,28 @@
         # The top's checks are of the source, and the source may change while
         # the launch waits (a prompt, the nix DB backup): what reaches the
         # guest is what is judged, on the copy, which only the launcher writes.
-        # -P keeps a symlink a symlink, whichever it is, for that check to find.
+        #  - -P keeps a symlink a symlink, whichever it is, and -R a FIFO a
+        #    FIFO, for that check to find (a plain cp would open a FIFO and
+        #    wait for a writer).
+        #  - The copy reads from a directory entered first: `cd -P` and a
+        #    check that it is still where it was resolved to, so an ancestor
+        #    swapped for a symlink in the meantime is not followed into host
+        #    files. What is copied is then the entries of that directory.
+        #  - --preserve=links keeps hardlinks as hardlinks within the copy
+        #    (never to the source), as du counted them: otherwise 40 names for
+        #    one file would take 40 times its size, before the check below.
         if [ -n "$CONTEXT" ]; then
           mkdir -m 700 "$INSTANCE_GUEST/context"
-          if [ -d "$CONTEXT" ]; then
-            cp -R -P -- "$CONTEXT/." "$INSTANCE_GUEST/context/"
-          else
-            cp -P -- "$CONTEXT" "$INSTANCE_GUEST/context/"
+          if [ -d "$CONTEXT" ]; then _CTX_DIR="$CONTEXT"; _CTX_SRC="."; else _CTX_DIR="$(dirname "$CONTEXT")"; _CTX_SRC="$(basename "$CONTEXT")"; fi
+          _CTX_RC=0
+          ( cd -P -- "$_CTX_DIR" 2>/dev/null && [ "$(pwd -P)" = "$_CTX_DIR" ] || exit 97
+            cp -R -P --preserve=links -- "$_CTX_SRC" "$INSTANCE_GUEST/context/" ) || _CTX_RC=$?
+          if [ "$_CTX_RC" = 97 ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: $_CTX_DIR is no longer where it was" >&2
+            exit 1
+          elif [ "$_CTX_RC" != 0 ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT could not be copied" >&2
+            exit 1
           fi
           # A copy keeps its source's modes, which may leave the owner (the
           # launcher, to whom the guest's agent is mapped) unable to read it:

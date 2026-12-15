@@ -543,7 +543,10 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   cat > $TMPDIR/shim/cp <<'EOF'
   #!${pkgs.bash}/bin/bash
   [ -z "''${SWAP_ENTRY:-}" ] || { rm -f "$SWAP_ENTRY"; ln -s /etc/passwd "$SWAP_ENTRY"; }
-  ${pkgs.coreutils}/bin/cp "$@"
+  # ...or for a FIFO, which a cp that opens it waits on for a writer: a timeout
+  # makes that a failure, not a stall.
+  [ -z "''${SWAP_FIFO:-}" ] || { rm -f "$SWAP_FIFO"; ${pkgs.coreutils}/bin/mkfifo "$SWAP_FIFO"; }
+  ${pkgs.coreutils}/bin/timeout 20 ${pkgs.coreutils}/bin/cp "$@"
   rc=$?
   # ...or leaves what it copied without the owner's read bit, as a copy of a file
   # of another user's with mode 0004 does.
@@ -593,6 +596,52 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   launch ctxnl MICROVM_CONTEXT=$TMPDIR/ctx-nl
   grep -qF -- '(1 file,' $TMPDIR/ctxnl/out && [ "$(cat $TMPDIR/ctxnl/rc)" = 0 ] \
     && ok "a file name with a newline is counted once" || { bad "newline file counted wrongly"; grep -F context $TMPDIR/ctxnl/out >&2; }
+
+  # Hardlinks count once in what the limit measures (du), so they stay hardlinks
+  # in the copy: 40 names for one 1 MiB file take 1 MiB, not 40, within a 2 MiB limit.
+  mkdir -p $TMPDIR/ctx-links; head -c 1048576 /dev/zero > $TMPDIR/ctx-links/f0
+  for i in $(seq 1 39); do ln $TMPDIR/ctx-links/f0 $TMPDIR/ctx-links/f$i; done
+  launch ctxlinks MICROVM_CONTEXT=$TMPDIR/ctx-links MICROVM_CONTEXT_MAX=2
+  if [ "$(cat $TMPDIR/ctxlinks/rc)" = 0 ] && [ "$(stat -c %h $TMPDIR/ctxlinks/boot/context/f0)" = 40 ] \
+     && [ "$(stat -c %i $TMPDIR/ctxlinks/boot/context/f0)" != "$(stat -c %i $TMPDIR/ctx-links/f0)" ]; then
+    ok "hardlinks stay hardlinks within the copy, and never to the source"
+  else bad "a hardlinked context was expanded or linked to the source"; cat $TMPDIR/ctxlinks/out >&2; fi
+
+  # A file replaced by a FIFO is refused from the copy, not waited on.
+  mkdir -p $TMPDIR/ctx-fifo; echo hi > $TMPDIR/ctx-fifo/prompt.md
+  launch ctxfifo MICROVM_CONTEXT=$TMPDIR/ctx-fifo/prompt.md SWAP_FIFO=$TMPDIR/ctx-fifo/prompt.md PATH=$TMPDIR/shim:$PATH
+  if [ "$(cat $TMPDIR/ctxfifo/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxfifo/out \
+     && [ -z "$(find $TMPDIR/ctxfifo -name '*-guest.args')" ] && gone; then
+    ok "a file context that became a FIFO is refused, not read"
+  else bad "a file context replaced by a FIFO: rc $(cat $TMPDIR/ctxfifo/rc)"; cat $TMPDIR/ctxfifo/out >&2; fi
+  rm -f $TMPDIR/ctx-fifo/prompt.md
+
+  # An ancestor of the path swapped for a symlink between the check and the copy
+  # (the mkdir of the copy's directory is the moment, here) is not followed into
+  # the host's files; the copy is read from the directory entered, and that must
+  # be where the path resolved.
+  cat > $TMPDIR/shim/mkdir <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  for d; do :; done
+  if [ -n "''${SWAP_ANCESTOR:-}" ] && [ "''${d%/guest/context}" != "$d" ]; then
+    mv "$SWAP_ANCESTOR" "$SWAP_ANCESTOR.orig"; ln -s "$SWAP_TARGET" "$SWAP_ANCESTOR"
+  fi
+  exec ${pkgs.coreutils}/bin/mkdir "$@"
+  EOF
+  chmod +x $TMPDIR/shim/mkdir
+  mkdir -p $TMPDIR/anc/inner $TMPDIR/hostonly/inner
+  echo benign > $TMPDIR/anc/inner/prompt.md; echo hostonly-secret > $TMPDIR/hostonly/inner/prompt.md
+  for case in "dir:$TMPDIR/anc/inner" "file:$TMPDIR/anc/inner/prompt.md"; do
+    kind=''${case%%:*}; p=''${case#*:}
+    launch ctxanc MICROVM_CONTEXT=$p SWAP_ANCESTOR=$TMPDIR/anc SWAP_TARGET=$TMPDIR/hostonly PATH=$TMPDIR/shim:$PATH
+    if [ "$(cat $TMPDIR/ctxanc/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxanc/out \
+       && [ -z "$(find $TMPDIR/ctxanc -name '*-guest.args')" ] && gone \
+       && ! grep -rqF 'hostonly-secret' $TMPDIR/ctxanc/boot 2>/dev/null; then
+      ok "a $kind context whose ancestor became a symlink is not followed into host files"
+    else bad "a $kind context with a swapped ancestor: rc $(cat $TMPDIR/ctxanc/rc)"; cat $TMPDIR/ctxanc/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxanc; rm -rf $TMPDIR/ctxanc
+    rm -f $TMPDIR/anc; mv $TMPDIR/anc.orig $TMPDIR/anc
+  done
 
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3
