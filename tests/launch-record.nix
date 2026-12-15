@@ -236,6 +236,8 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   refused budget-nan "API_BUDGET_TOKENS must be a positive integer" EGRESS_POLICY=enforce API_BUDGET_TOKENS=lots
   refused budget-zero "API_BUDGET_REQUESTS must be a positive integer" EGRESS_POLICY=enforce API_BUDGET_REQUESTS=0
   refused budget-unsealed "need EGRESS_POLICY=shadow|enforce" EGRESS_POLICY=monitor API_BUDGET_REQUESTS=10
+  refused direnv-allow "DIRENV_ALLOW and DIRENV_REEVAL were removed" DIRENV_ALLOW=1
+  refused direnv-reeval "DIRENV_ALLOW and DIRENV_REEVAL were removed" DIRENV_REEVAL=1
 
   [ "$fail" -eq 0 ] || exit 1
   touch $out

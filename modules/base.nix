@@ -506,18 +506,6 @@ COPYEOF
         source ${instance.dir}/env
         set +a
       fi
-      if [ "''${DIRENV_ALLOW:-0}" = "1" ]; then
-        if [ -f ~/.microvm-devshell ] && [ -s ~/.microvm-devshell ]; then
-          echo "loading dev environment..."
-          _ORIG_PATH="$PATH"
-          source ~/.microvm-devshell 2>/dev/null || true
-          export PATH="$PATH:$_ORIG_PATH"
-          unset _ORIG_PATH
-        else
-          echo "warning: dev shell cache not found — ensure DIRENV_ALLOW=1 is set on host"
-          [ -f ~/.microvm-devshell.err ] && cat ~/.microvm-devshell.err
-        fi
-      fi
       # The agent runs once per VM, from the console's login shell, and
       # nothing else starts it: any interactive bash in the guest reads this
       # file — one the agent opens itself, or `bash -l` typed at the console —

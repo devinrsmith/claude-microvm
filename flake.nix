@@ -445,6 +445,14 @@
         fi
         describe () { printf -- '--description=%s %s: %s, for %s' "$_DESCRIBE" "$ID" "$1" "$_FOR"; }
 
+        # DIRENV_ALLOW and DIRENV_REEVAL are gone: they evaluated the project's
+        # Nix code on the host before boot, behind a fence whose memory lay in
+        # the guest-writable agent home. A launch that still asks for them is
+        # refused rather than started without the dev shell it expects.
+        if [ "''${DIRENV_ALLOW:-0}" != 0 ] || [ -n "''${DIRENV_REEVAL:-}" ]; then
+          echo "error: DIRENV_ALLOW and DIRENV_REEVAL were removed: the launcher no longer evaluates the project's dev shell on the host. Run nix develop in the VM instead, and unset them" >&2
+          exit 1
+        fi
         VM_MEM="''${VM_MEM:-${toString defaultMem}}"
         VM_VCPU="''${VM_VCPU:-${toString defaultVcpu}}"
         # A wall-clock limit on the VM: when it is up, the power button, and
@@ -644,15 +652,6 @@
           ephemeral)
             if [ -n "''${AGENT_HOME:-}" ]; then
               echo "error: AGENT_HOME_MODE=ephemeral makes its own agent home for the launch; unset AGENT_HOME (got '$AGENT_HOME')" >&2
-              exit 1
-            fi
-            # The dev-shell fence prompts before re-evaluating Nix files that
-            # changed since its last evaluation, which it remembers in agent
-            # home. A fresh one remembers nothing, so every evaluation would
-            # pass as a first one — including of a flake.nix an earlier guest
-            # rewrote.
-            if [ "''${DIRENV_ALLOW:-0}" = 1 ]; then
-              echo "error: DIRENV_ALLOW=1 cannot be combined with AGENT_HOME_MODE=ephemeral: with no agent home to remember what it evaluated, every launch would evaluate the project's Nix code on the host unprompted" >&2
               exit 1
             fi ;;
           *)
@@ -1701,7 +1700,7 @@ EOF
         [ -S "$AGENT_SOCK" ] || { echo "error: agent-home virtiofsd socket did not appear"; exit 1; }
 
         # Write host env vars for the VM, into this launch's instance dir
-        echo "DIRENV_ALLOW=''${DIRENV_ALLOW:-0}" > "$INSTANCE_ENV"
+        : > "$INSTANCE_ENV"
         # The file carries API keys and whatever EXTRA_ENV forwards — keep it
         # owner-only. In the guest it shows as the agent's, still 0600.
         chmod 600 "$INSTANCE_ENV"
@@ -1833,92 +1832,6 @@ EOF
           if [ -d "$_CA_DIR" ] && [ -z "$(ls -A "$_CA_DIR" 2>/dev/null)" ]; then
             echo "warning: no certificate files found in EXTRA_CA_CERTS=$EXTRA_CA_CERTS"
             rm -rf "$_CA_DIR"
-          fi
-        fi
-
-        # Pre-cache dev shell environment on host (fast) so the VM doesn't have to evaluate nix
-        _DEVSHELL_CACHE="$AGENT_DIR/.microvm-devshell"
-        if [ "''${DIRENV_ALLOW:-0}" = "1" ]; then
-          # Detection only — no evaluation, no side effects, and reached only
-          # with DIRENV_ALLOW=1, which is what keeps `nix print-dev-env` off an
-          # untrusted $WORK. tests/devshell-detection.nix extracts the region
-          # between these markers and drives it against fixture directories, so
-          # keep it free of anything that touches the host.
-          #
-          # devenv.nix is the marker for a devenv project: it is what `devenv
-          # init` writes and what gets committed. .devenv.flake.nix is generated
-          # state — devenv's own .gitignore starts with `.devenv*`, and it does
-          # not exist until a first build — so it stays as a fallback for older
-          # layouts rather than as the thing detection depends on. See issue #19.
-          # BEGIN devshell-detect
-          _DEVSHELL_ELIGIBLE=0
-          _CACHE_CMD=""
-          if [ -f "$WORK/flake.nix" ] || [ -f "$WORK/devenv.nix" ] || [ -f "$WORK/.devenv.flake.nix" ]; then
-            _DEVSHELL_ELIGIBLE=1
-            # No flake.nix at the top level means there is nothing for
-            # `nix print-dev-env` to evaluate, whichever devenv files are present.
-            if ! [ -f "$WORK/flake.nix" ]; then
-              _CACHE_CMD="devenv print-dev-env"
-            elif [ -f "$WORK/devenv.nix" ]; then
-              _CACHE_CMD="nix print-dev-env --no-update-lock-file --impure $WORK"
-            else
-              _CACHE_CMD="nix print-dev-env --no-update-lock-file $WORK"
-            fi
-          fi
-          # END devshell-detect
-
-          if [ "$_DEVSHELL_ELIGIBLE" = "0" ]; then
-            echo "warning: DIRENV_ALLOW=1 but $WORK has no flake.nix or devenv.nix — no dev shell to load"
-          else
-            _CURRENT_HASH="$( (cat "$WORK/flake.nix" "$WORK/flake.lock" "$WORK/.devenv.flake.nix" "$WORK/devenv.nix" "$WORK/devenv.yaml" "$WORK/devenv.lock" 2>/dev/null || true) | sha256sum | cut -c1-16)"
-            _CACHED_HASH=""
-            [ -f "$_DEVSHELL_CACHE.hash" ] && _CACHED_HASH="$(cat "$_DEVSHELL_CACHE.hash")"
-            # The guest can write /work, so Nix files changed since the last
-            # evaluation may have been edited by the agent — and this cache
-            # step evaluates them ON THE HOST. A first-time eval is the user's
-            # own fresh DIRENV_ALLOW=1; a *changed* input is exactly the
-            # guest-to-host path the README warns about, so it needs a human
-            # (or an explicit DIRENV_REEVAL=1) to proceed.
-            if [ -n "$_CACHED_HASH" ] && [ "$_CURRENT_HASH" != "$_CACHED_HASH" ] \
-               && [ -z "''${DIRENV_REEVAL:-}" ]; then
-              echo "note: the project's Nix files (flake.nix/devenv.*) changed since the dev"
-              echo "      shell was last cached — by your own host edits, or by a previous VM"
-              echo "      session writing /work. Re-evaluating runs their Nix code on the HOST,"
-              echo "      so it is gated when the source is not already trusted."
-              echo "      (DIRENV_REEVAL=1 skips this prompt; DIRENV_ALLOW=0 skips the dev shell.)"
-              _DIRENV_ANSWER=""
-              if [ -t 0 ]; then
-                read -r -p "re-evaluate on the host? [y/N] " _DIRENV_ANSWER
-              fi
-              case "$_DIRENV_ANSWER" in
-                y|Y|yes) ;;
-                *)
-                  echo "not evaluating. The previous dev shell cache (if any) is used as-is;"
-                  echo "review the changes and relaunch, or set DIRENV_REEVAL=1 to re-evaluate"
-                  echo "without this prompt."
-                  _DEVSHELL_SKIP_EVAL=1
-                  ;;
-              esac
-            fi
-            if [ -z "''${_DEVSHELL_SKIP_EVAL:-}" ] \
-               && { [ "$_CURRENT_HASH" != "$_CACHED_HASH" ] || [ ! -s "$_DEVSHELL_CACHE" ]; }; then
-              echo "caching dev shell environment..."
-              case "$_CACHE_CMD" in
-                devenv\ *)
-                  if ! command -v devenv >/dev/null 2>&1; then
-                    echo "warning: $WORK is a devenv project, but devenv is not on PATH — the dev shell will not be available in the VM"
-                  fi
-                  ;;
-              esac
-              if (cd "$WORK" && eval "$_CACHE_CMD") > "$_DEVSHELL_CACHE.tmp" 2>"$_DEVSHELL_CACHE.err"; then
-                mv "$_DEVSHELL_CACHE.tmp" "$_DEVSHELL_CACHE"
-                echo "$_CURRENT_HASH" > "$_DEVSHELL_CACHE.hash"
-                rm -f "$_DEVSHELL_CACHE.err"
-              else
-                rm -f "$_DEVSHELL_CACHE.tmp"
-                echo "warning: could not cache the dev shell; see ~/.microvm-devshell.err in the VM"
-              fi
-            fi
           fi
         fi
 
@@ -2177,12 +2090,6 @@ EOF
           fi
           _hint "''${_SHARE_NAMES[$_i]}, from ''${_SHARE_VARS[$_i]}"
         done
-        if [ "''${DIRENV_ALLOW:-0}" = "1" ]; then
-          _row "dev shell" bad "loaded from the project — its Nix code is evaluated on the HOST"
-        else
-          _row "dev shell" ok "not loaded"
-          _hint "DIRENV_ALLOW=1 loads the project's dev shell (evaluated on the host)"
-        fi
         if [ "''${WORKSPACE_GUARD:-}" = "1" ]; then
           _row workspace ok "guard on — host-executed config is read-only in the guest"
           _hint ".git/hooks, .git/config, .mcp.json, .claude/{commands,agents}, .envrc${
@@ -2372,7 +2279,6 @@ EOF
             --arg builtinTunnel "''${EGRESS_BUILTIN_TUNNEL:-}" \
             --argjson userEndpoints "$(${pkgs.jq}/bin/jq -c 'map({name, prefix: ("/" + .name), upstream, allowedPaths: .rules, usage: null, tunnel, builtin: false, credential, git})' <<< "$_EGRESS_USER_EPS")" \
             --argjson keys "$(_words "$_CONTRACT_KEYS")" --argjson extraEnv "$(_words "$_CONTRACT_EXTRA")" \
-            --arg direnv "''${DIRENV_ALLOW:-0}" \
             '{version: 1, id: $id, flavor: $flavor, booted: $booted,
               workspace: {dir: $work, mode: $workspaceMode, guard: ($guard == "1")},
               agentHome: {dir: $agentHome, mode: $agentHomeMode},
@@ -2386,7 +2292,7 @@ EOF
                        apiBudget: (if $budgetRequests == "" and $budgetTokens == "" then null
                                    else {maxRequests: ($budgetRequests | tonumber? // null), maxTokens: ($budgetTokens | tonumber? // null)} end),
                        endpoints: (if ($policy == "shadow" or $policy == "enforce") then ($endpoints | map(if $builtinTunnel != "" then .tunnel = $builtinTunnel else . end)) + $userEndpoints else [] end)},
-              env: {apiKeys: $keys, extraEnv: $extraEnv, devShellFromHost: ($direnv == "1")},
+              env: {apiKeys: $keys, extraEnv: $extraEnv, devShellFromHost: false},
               ended: null}')"
           # Evidence the launch cannot give is a launch that should not run.
           if ! _record_write "$_RECORD_JSON"; then
@@ -2929,10 +2835,6 @@ EOF
         agent-console = import ./tests/agent-console.nix {
           inherit pkgs lib;
           config = self.nixosConfigurations."claude-${system}".config;
-        };
-        devshell-detection = import ./tests/devshell-detection.nix {
-          inherit pkgs lib;
-          runner = self.packages.${system}.claude;
         };
         settings-seed = import ./tests/settings-seed.nix {
           inherit pkgs lib;

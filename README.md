@@ -14,7 +14,6 @@ The agent starts automatically on boot. Exiting the agent shuts down the VM.
 - **Per-project state that persists.** Sessions, credentials and settings live in a host directory that survives relaunches. Each agent gets its own; several VMs can run against the same project, or different ones in parallel.
 - **Four agents from one set of modules.** Claude Code, Gemini CLI, Codex CLI and Pi — see [Flavors](#flavors).
 - **Container runtimes on demand.** Docker, containerd, CRI-O and Podman, activated per launch with `ENABLE_CRI` and backed by a real disk rather than the share.
-- **Your dev shell inside the guest.** A project's `flake.nix` or devenv shell is evaluated once on the host, cached, and sourced at boot — no Nix evaluation in the VM.
 - **Little left behind.** The writable Nix store is a per-run sparse disk removed on exit; [Leaving nothing on the host](#leaving-nothing-on-the-host) inventories everything else and how to avoid it.
 
 ## Flavors
@@ -76,9 +75,6 @@ WORK_DIR=/path/to/project make claude.run
 # Run multiple VMs on the same project (each gets a random instance ID)
 make claude.run   # terminal 1
 make claude.run   # terminal 2
-
-# Load WORK_DIR's dev shell (flake.nix or devenv) into the agent's PATH
-DIRENV_ALLOW=1 make claude.run
 
 # Use a custom directory for agent home
 AGENT_HOME=~/.claude-vm make claude.run
@@ -400,10 +396,8 @@ project's usual `<basename>-<hash>-egress`, the record of what each launch did.
 A launcher killed outright leaves its directory behind; the next ephemeral
 launch of the same flavor removes every one whose launch is no longer running.
 
-It cannot be combined with `AGENT_HOME` (the launch picks the directory), nor
-with `DIRENV_ALLOW=1`: the dev shell's guard against evaluating Nix files a
-guest rewrote remembers its last evaluation in agent home, and a fresh one
-would let every evaluation through unprompted. It also refuses a `WORK_DIR` that
+It cannot be combined with `AGENT_HOME` (the launch picks the directory). It
+also refuses a `WORK_DIR` that
 contains its own state (`$XDG_DATA_HOME/<agent>-microvm`, or `AGENT_HOME`'s
 parent), such as `WORK_DIR=$HOME` or `/`, and one that lies inside
 `$XDG_DATA_HOME/<agent>-microvm` (its `.ephemeral` directory, a launch's home):
@@ -565,7 +559,7 @@ It is written just before the VM boots and completed when the launch ends:
 | `agentHome` | `dir`, `mode` (`persistent`/`ephemeral`) |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
 | `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
-| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost` (`DIRENV_ALLOW=1`) |
+| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost`, always `false` since the launcher stopped evaluating dev shells on the host, kept so that readers of the record go on working |
 | `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget`/`hostLocal` counts from the audit log; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
 
 A record whose `ended` is still `null` after the launcher has gone is one whose
@@ -759,8 +753,7 @@ The VM provides strong isolation from the host:
 
 Every launch prints a **session contract** before boot: project path and mount
 mode, agent home, the [guest share](#per-launch-instance-directory) and what
-this launch put in it, whether the dev shell evaluated the project's Nix code
-on the host, workspace guard, egress mode, which env vars reach the guest
+this launch put in it, workspace guard, egress mode, which env vars reach the guest
 (names only, never values), container state, resources, and the launch's ID
 with the command that stops it — so what a run can reach is
 visible while it is still cheap to stop. Each row carries a status dot (green:
@@ -778,17 +771,6 @@ marked `⚠`.
 
 A few things worth knowing before pointing this at code you don't trust:
 
-- **`DIRENV_ALLOW=1` evaluates the work directory's Nix code on the host.** The dev
-  shell cache runs `nix print-dev-env` (or `devenv print-dev-env`) against
-  `$WORK_DIR` *outside* the VM, before boot. Since the guest can write `/work`,
-  a `flake.nix` or `devenv.nix` modified during a session would be evaluated on
-  the host on the next launch — a guest-to-host path that needs no kernel bug.
-  The launcher therefore fences it: when the Nix files changed since the last
-  evaluation, it prompts before evaluating (and refuses in non-interactive
-  runs); `DIRENV_REEVAL=1` skips the prompt deliberately. A first-time
-  evaluation — your own fresh `DIRENV_ALLOW=1` — proceeds without one. Still:
-  don't combine `DIRENV_ALLOW=1` with a `WORK_DIR` whose contents you wouldn't
-  run on the host yourself.
 - **The guest can write workspace paths whose contents execute on the host
   later** — `.git/hooks`, `.git/config`, the hook directories and managers a
   `core.hooksPath` can point at (`.githooks`, `.husky`,
@@ -876,21 +858,13 @@ Copying a long line off the screen can still break it into several: the agent
 draws its own output row by row, and a terminal can only join back lines it
 wrapped itself.
 
-### Nix dev shell support
+### Nix dev shells
 
-If your project has a `flake.nix` dev shell or uses [devenv](https://devenv.sh/), set `DIRENV_ALLOW=1` to make those tools available inside the VM:
-
-```sh
-DIRENV_ALLOW=1 WORK_DIR=/path/to/project make claude.run
-```
-
-The dev shell environment is cached on the host and sourced on VM boot — no nix evaluation inside the guest:
-
-- **Flake projects** (`flake.nix`): cached via `nix print-dev-env`
-- **Flake-based devenv** (`flake.nix` + `devenv.nix`): cached via `nix print-dev-env --impure`
-- **devenv without a flake** (`devenv.nix`, as written by `devenv init`): cached via `devenv print-dev-env` (requires `devenv` on host PATH)
-
-The cache is invalidated automatically when `flake.nix`, `flake.lock`, `.devenv.flake.nix`, `devenv.nix`, `devenv.yaml`, or `devenv.lock` changes. If caching fails, check `~/.microvm-devshell.err` inside the VM for the error. A launch that finds nothing to cache, or that needs `devenv` when it is not on PATH, says so on the console.
+The launcher evaluates nothing of the project on the host. Inside the VM,
+`nix develop` builds the project's dev shell from its `flake.nix`, with the
+guest's own Nix and writable store. (`DIRENV_ALLOW`, which used to evaluate
+it on the host before boot, is gone: a guest could switch off the prompt that
+guarded it. A launch that still sets it is refused.)
 
 ### Custom CA certificates
 
@@ -1230,8 +1204,8 @@ Inside the VM, `vm-work-diff` lists what the session changed (`--patch` for
 a unified diff), and anything worth keeping is copied to `/home/agent`, which
 remains a persistent host share. Two things to know: writes to `/work` cost
 VM memory in this mode (the upper layer is a tmpfs), and the host-side
-tooling that reads the project before boot (`DIRENV_ALLOW` caching, settings
-seeding) sees the pristine host state, as before.
+tooling that reads the project before boot (settings seeding) sees the
+pristine host state, as before.
 
 ### Extra environment variables
 
@@ -1314,8 +1288,6 @@ Rebuild with `make claude`.
 | `VM_TIMEOUT` | Wall-clock limit on the VM, in seconds or with an `s`/`m`/`h` suffix: then the power button, `quit` after `VM_TIMEOUT_GRACE`, and exit status 124 — see [Wall-clock limit](#wall-clock-limit) | `0` (none) |
 | `VM_TIMEOUT_GRACE` | How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped | `60` |
 | `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) |
-| `DIRENV_ALLOW` | Set to `1` to load the project's dev shell (flake.nix or devenv) into the agent's environment | `0` |
-| `DIRENV_REEVAL` | Set to `1` to re-evaluate changed project Nix files on the host without the interactive prompt (see [Hardening notes](#hardening-notes)) | (prompt) |
 | `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) |
 | `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` |
 | `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) |
