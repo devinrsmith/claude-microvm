@@ -192,35 +192,11 @@
             # can show where every rule comes from and what overrode it.
             _EGRESS_ALLOWLIST_FILE="$EGRESS_DIR/session-$_EGRESS_STAMP.allowlist"
             _EGRESS_RULES="$_EGRESS_ALLOWLIST_FILE.rules"
-            # tests/egress-builtin.nix extracts the region between these
-            # markers and runs it against the real proxy, so keep it
+            # In parts/egress-allowlist.sh, which tests/egress-builtin.nix
+            # sources on its own and runs against the real proxy, so keep it
             # self-contained on EGRESS_BUILTIN, EGRESS_ALLOWLIST, EGRESS_ALLOW,
             # EGRESS_DENY, EGRESS_POLICY and the _EGRESS_* / _C_* variables.
-            # BEGIN egress-allowlist
-            _EGRESS_EP_HOSTS=@av:egressEndpointHostsArg@
-            if [ -n "${_EGRESS_USER_HOSTS:-}" ]; then _EGRESS_EP_HOSTS="$_EGRESS_EP_HOSTS"$'\n'"$_EGRESS_USER_HOSTS"; fi
-            {
-              if [ "$EGRESS_BUILTIN" = 1 ]; then
-              @av:allowlistSources@
-              fi
-              if [ -n "${EGRESS_ALLOWLIST:-}" ]; then
-                if [ ! -f "$EGRESS_ALLOWLIST" ]; then
-                  echo "error: EGRESS_ALLOWLIST=$EGRESS_ALLOWLIST is not a file" >&2
-                  exit 1
-                fi
-                @av:gawk@/bin/awk -v l="EGRESS_ALLOWLIST · $(_tilde "$EGRESS_ALLOWLIST")" '{ print l "\t" $0 }' "$EGRESS_ALLOWLIST"
-              fi
-              if [ -n "${EGRESS_ALLOW:-}" ]; then
-                printf '%s\n' "${EGRESS_ALLOW//,/ }" | tr ' ' '\n' | @av:gawk@/bin/awk '{ print "EGRESS_ALLOW\t" $0 }'
-              fi
-            } > "$_EGRESS_RULES.src"
-            @av:gawk@/bin/awk -f @av:egressRulesAwk@ \
-              -v deny="${EGRESS_DENY:-}" -v mode="$EGRESS_POLICY" -v builtin="$EGRESS_BUILTIN" -v endpoints="$_EGRESS_EP_HOSTS" \
-              -v allowout="$_EGRESS_ALLOWLIST_FILE" -v contractout="$_EGRESS_RULES" \
-              -v B="$_C_B" -v D="$_C_D" -v R="$_C_R" -v G="$_C_G" -v Y="$_C_Y" -v Z="$_C_0" \
-              "$_EGRESS_RULES.src"
-            rm -f "$_EGRESS_RULES.src"
-            # END egress-allowlist
+@av:part-egress-allowlist@
             # A closed endpoint takes its host out of the allowlist for
             # everything else (github.com: Nix fetches, git over ssh). Say so
             # where an allowlist entry covers that host, since the entry now
@@ -264,24 +240,11 @@
             _EGRESS_BUDGET_TOKENS="${API_BUDGET_TOKENS:-}"
             _EGRESS_PROXY_MODE="enforce"
             [ "$EGRESS_POLICY" = "shadow" ] && _EGRESS_PROXY_MODE="log"
-            # tests/egress-config.nix extracts the region between these
-            # markers and feeds the result to the real egress-proxy binary,
+            # In parts/egress-proxy-config.sh, which tests/egress-config.nix
+            # sources on its own and feeds to the real egress-proxy binary,
             # so keep it self-contained on the _EGRESS_* variables above and
             # the per-endpoint lines generated at eval time.
-            # BEGIN egress-proxy-config
-            _EGRESS_EPS=""
-            @av:egressEndpointJson@
-            # EGRESS_ENDPOINTS', normalised up front (_EGRESS_USER_EPS): no budget,
-            # and the tunnel as given — closed unless the user opened it.
-            _EGRESS_EP_USER="$(@av:jq@/bin/jq -r 'map({prefix: ("/" + .name), upstream: .origin, header, allowedPaths, tunnel}
-                + (if .credential.env then {keyEnv: .credential.env} else {keyFile: .credential.file} end)
-                + (if .authScheme then {authScheme} else {} end) + (if .authUser then {authUser} else {} end) | tojson) | join(",")' <<< "${_EGRESS_USER_EPS:-[]}")"
-            if [ -n "$_EGRESS_EP_USER" ]; then _EGRESS_EPS="$_EGRESS_EPS,$_EGRESS_EP_USER"; fi
-            cat > "$_EGRESS_PROXY_CFG" <<EOF
-{"listen":"127.0.0.1:0","mode":"$_EGRESS_PROXY_MODE","allowlistFile":"$_EGRESS_ALLOWLIST_FILE","auditLog":"$EGRESS_AUDIT","portFile":"$_EGRESS_PORTFILE","usageFile":"$_EGRESS_USAGE_FILE","endpoints":[${_EGRESS_EPS#,}]}
-EOF
-            chmod 600 "$_EGRESS_PROXY_CFG"
-            # END egress-proxy-config
+@av:part-egress-proxy-config@
             # The hosts whose tunnel is closed, for the exit summary: a refused
             # CONNECT there is the closed tunnel doing its job, not a host the
             # allowlist lacks.

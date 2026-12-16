@@ -240,13 +240,14 @@
       # concatenates the files and replaces each @av:name@ with values.name.
       # Every placeholder must have a value and every value a placeholder: a
       # rename on either side fails evaluation instead of leaving an "@av:" in
-      # the launcher or a value that goes nowhere.
-      fillPlaceholders = what: files: values:
+      # the launcher or a value that goes nowhere. `extra` is more text whose
+      # placeholders count as uses (the parts, filled from the same values).
+      fillPlaceholdersWith = { extra ? "" }: what: files: values:
         let
           text = lib.concatMapStrings builtins.readFile files;
           names = lib.attrNames values;
           has = s: t: builtins.replaceStrings [ s ] [ "" ] t != t;
-          unused = lib.filter (n: !has "@av:${n}@" text) names;
+          unused = lib.filter (n: !has "@av:${n}@" (text + extra)) names;
           # Checked on the files, not on the result: a value may itself
           # hold "@av:" (a share's mount point, say), which is data.
           unresolved = builtins.replaceStrings (map (n: "@av:${n}@") names) (map (_: "") names) text;
@@ -258,6 +259,7 @@
         assert lib.assertMsg (!has "@av:" unresolved)
           "${what}: placeholders without a value: ${lib.concatStringsSep ", " unfilled}";
         filled;
+      fillPlaceholders = fillPlaceholdersWith { };
 
       mkRunnerScript = { pkgs, runner, dataDirName, apiKeyVars, agentName, settingsFile, defaultMem, defaultVcpu, defaultCriSize, storeDiskBacked, defaultStoreSize, egressReport, egressAllowlistSources, egressProxy, flavorEndpoints, shares ? { }, guardRepoDepth }:
         let
@@ -312,7 +314,18 @@
           # optional/ blocks are the parts only some flavors or guests have.
           optional = file: values:
             lib.removeSuffix "\n" (fillPlaceholders file [ ./scripts/launcher/optional/${file} ] values);
-          launcher = pkgs.writeShellScriptBin "microvm-run" (fillPlaceholders "scripts/launcher" [
+          # parts/ are pieces of the main files, in files of their own so a
+          # test can source one as the launcher runs it (passthru.parts):
+          # filled from the same values, and put in at @av:part-<name>@.
+          partFiles = {
+            egress-endpoints = ./scripts/launcher/parts/egress-endpoints.sh;
+            egress-allowlist = ./scripts/launcher/parts/egress-allowlist.sh;
+            egress-proxy-config = ./scripts/launcher/parts/egress-proxy-config.sh;
+          };
+          parts = lib.mapAttrs (n: f: lib.removeSuffix "\n"
+            (fillPlaceholdersWith { extra = mainText + partsText; } "scripts/launcher/parts/${n}.sh" [ f ] launcherValues)) partFiles;
+          partsText = lib.concatMapStrings builtins.readFile (lib.attrValues partFiles);
+          mainFiles = [
             ./scripts/launcher/05-config.sh
             ./scripts/launcher/10-scope.sh
             ./scripts/launcher/20-egress-checks.sh
@@ -322,7 +335,13 @@
             ./scripts/launcher/60-qemu.sh
             ./scripts/launcher/70-contract.sh
             ./scripts/launcher/80-run.sh
-          ] {
+          ];
+          mainText = lib.concatMapStrings builtins.readFile mainFiles;
+          launcher = pkgs.writeShellScriptBin "microvm-run" (fillPlaceholdersWith
+            { extra = partsText; }
+            "scripts/launcher" mainFiles
+            (launcherValues // lib.mapAttrs' (n: v: lib.nameValuePair "part-${n}" v) parts));
+          launcherValues = {
             # Tools, by package name.
             coreutils = "${pkgs.coreutils}";
             diffutils = "${pkgs.diffutils}";
@@ -410,15 +429,23 @@
               fi'';
             passtArgs = lib.escapeShellArgs passtArgs;
             passtNoHostLoopback = lib.escapeShellArgs passtNoHostLoopback;
-          });
+          };
         # microvm-stop beside microvm-run, so a launch can name it in its
         # contract and result/bin/ has both.
         in pkgs.symlinkJoin {
           name = "microvm-run";
           paths = [ launcher ] ++ microvmTools pkgs;
           meta.mainProgram = "microvm-run";
-          # The script itself, for tests that read its text at eval time.
-          passthru = { inherit launcher; };
+          # The script itself, for tests that read its text at eval time,
+          # and its parts as files, for tests that source one: parts/, the
+          # generated settings checks, and settings-seed for a flavor that
+          # seeds a settings file.
+          passthru = {
+            inherit launcher;
+            parts = lib.mapAttrs (n: t: pkgs.writeText "microvm-run-${n}.sh" (t + "\n"))
+              (parts // { settings-checks = launcherValues.settingsChecks; }
+                // lib.optionalAttrs (settingsFile != null) { settings-seed = launcherValues.settingsSeed; });
+          };
         };
 
       # The guest every flavor is built from, before its agent module.

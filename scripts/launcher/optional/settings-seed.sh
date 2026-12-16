@@ -6,10 +6,10 @@
 # across launches until the host file moves — at which point the host
 # wins, whole-file. This is convenience, not enforcement: the guest can
 # rewrite the file mid-session like any other agent-home state.
-# tests/settings-seed.nix extracts the region between these markers and
-# drives it against fixtures; keep it self-contained on AGENT_SETTINGS,
-# AGENT_DIR and the tools in the runner closure.
-# BEGIN settings-seed
+# tests/settings-seed.nix sources this block on its own (the runner's
+# parts.settings-seed) and drives it against fixtures; keep it
+# self-contained on AGENT_SETTINGS, AGENT_DIR and the tools in the runner
+# closure.
 if [ -n "${AGENT_SETTINGS:-}" ]; then
   if [ ! -f "$AGENT_SETTINGS" ]; then
     echo "error: AGENT_SETTINGS=$AGENT_SETTINGS is not a file" >&2
@@ -34,4 +34,3 @@ if [ -n "${AGENT_SETTINGS:-}" ]; then
     echo "seeded @av:settingsFile@ from $AGENT_SETTINGS"
   fi
 fi
-# END settings-seed

@@ -21,11 +21,8 @@ let
 in
 pkgs.runCommand "egress-config" { nativeBuildInputs = [ pkgs.jq pkgs.curl pkgs.git pkgs.socat pkgs.sqlite ]; } ''
   script=${runner}/bin/microvm-run
-  awk '/# BEGIN egress-proxy-config/{f=1;next} /# END egress-proxy-config/{f=0} f' "$script" > region.sh
-  if [ ! -s region.sh ]; then
-    echo "FAIL: no egress-proxy-config region found in the runner — did the markers move?" >&2
-    exit 1
-  fi
+  # The proxy config's part of the launcher, filled in as the runner has it.
+  cp ${runner.parts.egress-proxy-config} region.sh
 
   echo "github.com" > allow.txt
   export _EGRESS_PROXY_CFG=$PWD/cfg.json
@@ -119,10 +116,9 @@ pkgs.runCommand "egress-config" { nativeBuildInputs = [ pkgs.jq pkgs.curl pkgs.g
   done
 
   # --- EGRESS_ENDPOINTS (README "User-defined endpoints") ----------------------
-  # The launcher's check and normalisation, extracted like the proxy config;
-  # its output feeds the region above, and the result the real proxy.
-  awk '/# BEGIN egress-endpoints/{f=1;next} /# END egress-endpoints/{f=0} f' "$script" > endpoints.sh
-  [ -s endpoints.sh ] || { echo "FAIL: no egress-endpoints region in the runner" >&2; exit 1; }
+  # The launcher's check and normalisation, a part like the proxy config;
+  # its output feeds the part above, and the result the real proxy.
+  cp ${runner.parts.egress-endpoints} endpoints.sh
   echo '{"value":"file-held","expires_at":"2099-01-01T00:00:00Z"}' > key.json
   cat > eps.json <<EOF
   [ { "name": "forge", "upstream": "https://forgejo.example", "credential": {"env": "FORGE_TOKEN"},
