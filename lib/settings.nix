@@ -114,6 +114,10 @@ let
     { name = "WORKSPACE_MODE"; configure = true; type = "enum"; values = [ "passthrough" "ephemeral" ]; default = "passthrough"; sources = "any";
       help = "passthrough writes to the host at once; ephemeral keeps writes in the VM until poweroff.";
       doc = "`passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace)"; }
+    { name = "EPHEMERAL_IGNORE"; type = "flag"; guest = true; sources = "any";
+      docDefault = "(unset)";
+      help = "In the guest (EXTRA_ENV): start the agent although the ephemeral overlay did not mount.";
+      doc = "Set inside the guest, through `EXTRA_ENV=EPHEMERAL_IGNORE=1`: start the agent under `WORKSPACE_MODE=ephemeral` although `/work` is not the overlay, so its writes reach the host. For diagnosis; `WORKSPACE_MODE=passthrough` is the deliberate way. See [Ephemeral workspace](#ephemeral-workspace)"; }
     { name = "NO_PAUSE"; type = "flag"; sources = "any";
       docDefault = "(pause)";
       help = "1 boots without waiting for Enter on the session contract.";
@@ -160,6 +164,10 @@ let
     { name = "EGRESS_POLICY"; configure = true; type = "enum"; values = [ "open" "monitor" "alert" "shadow" "enforce" ]; default = "open"; sources = "any";
       help = "open, monitor, alert (observe), shadow or enforce (sealed, through the proxy).";
       doc = "`open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy)"; }
+    { name = "EGRESS_SEAL_IGNORE"; type = "flag"; guest = true; sources = "any";
+      docDefault = "(unset)";
+      help = "In the guest (EXTRA_ENV): start the agent although the sealed netdev's self-test failed.";
+      doc = "Set inside the guest, through `EXTRA_ENV=EGRESS_SEAL_IGNORE=1`: start the agent under `shadow`/`enforce` although the boot-time self-test found the seal not holding, so the guest may reach the network past the proxy. For diagnosis; `EGRESS_POLICY=open` is the deliberate way. See [Egress policy](#egress-policy)"; }
     { name = "HOST_LOOPBACK"; type = "flag"; default = "0"; sources = "not-project";
       modes = { "in" = unsealed; outside = "warn"; why = "the seal leaves no direct path to the host"; };
       help = "1 lets the guest reach the host's loopback in the unsealed modes.";

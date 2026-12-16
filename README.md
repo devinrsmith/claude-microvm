@@ -1,4 +1,4 @@
-# claude-vm
+# agent-vm
 
 Run AI coding agents in isolated NixOS microVMs via [microvm.nix](https://github.com/microvm-nix/microvm.nix) (QEMU+KVM). Your project directory is mounted read-write at `/work` inside the guest via virtiofs — no root required.
 
@@ -143,7 +143,7 @@ Add as a dependency in another project's `flake.nix`:
 
 Then `nix develop` gives you `microvm-run` in the shell.
 
-### Building on claude-microvm
+### Building on agent-vm
 
 A flake that needs a different guest — extra packages, its own NixOS
 settings — builds it from a flavor rather than forking this repo:
@@ -175,9 +175,11 @@ settings — builds it from a flavor rather than forking this repo:
 | `lib.flavors` | The flavor names. |
 
 `modules` come after everything this flake sets, so they can extend or
-override any of it; the options meant for that are `claude-vm.*`
-(`modules/base.nix`, `modules/cri.nix`) and `microvmPolicy.*`
-(microvm-policy). The launcher takes its memory, vCPU and disk defaults from
+override any of it; the options meant for that are `claude-vm.*` —
+`agent`, `store`, `shares` and `instance` (`modules/base.nix`), `cri`
+(`modules/cri.nix`), `console` (`modules/console.nix`) and `hardening`, the
+guest's kernel-module blocklist (`modules/hardening.nix`) — and
+`microvmPolicy.*` (microvm-policy). The launcher takes its memory, vCPU and disk defaults from
 the guest, so setting them there sets both. The agent name
 (`claude-vm.agent.name`) must stay the flavor's: the launcher and the guest's
 shares are wired by it, and `mkRunner` refuses a guest that renamed it.
@@ -1278,9 +1280,9 @@ Rebuild with `make claude`.
 
 | Resource | Default |
 |----------|---------|
-| RAM      | 8192 MB (CRI module overrides base 4096 MB) |
-| vCPUs    | 4       |
-| Network  | User-mode (SLiRP) |
+| RAM      | 8192 MB (`VM_MEM`, or `claude-vm.agent.mem` in the guest) |
+| vCPUs    | 4 (`VM_VCPU`, or `claude-vm.agent.vcpu`) |
+| Network  | User-mode: passt under `open`/`monitor`/`alert`, QEMU's slirp, sealed behind the proxy, under `shadow`/`enforce` |
 | Work dir | Host directory via virtiofs (read-write) |
 | Home dir | `~/.local/share/<agent>-microvm/<basename>-<hash>`, or `by-name/<name>/home` under `MICROVM_NAME` (shared across instances) or custom via `AGENT_HOME` |
 | Root fs  | RAM-backed tmpfs (50% of `VM_MEM`) |
@@ -1438,6 +1440,7 @@ protection there, is refused.
 | `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) | no |
 | `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) | yes |
 | `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` | yes |
+| `EPHEMERAL_IGNORE` | Set inside the guest, through `EXTRA_ENV=EPHEMERAL_IGNORE=1`: start the agent under `WORKSPACE_MODE=ephemeral` although `/work` is not the overlay, so its writes reach the host. For diagnosis; `WORKSPACE_MODE=passthrough` is the deliberate way. See [Ephemeral workspace](#ephemeral-workspace) | (unset) | through `EXTRA_ENV` |
 | `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints; `c` there configures — see [Configure at the pause](#configure-at-the-pause)). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) | yes |
 | `ENABLE_CRI` | Comma-separated list of container runtimes to activate: `containerd`, `crun`, `crio`, `docker`, `podman` | (disabled) | yes |
 | `CRI_STORAGE_SIZE` | Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support) | `30720` (30 GiB) | yes |
@@ -1448,6 +1451,7 @@ protection there, is refused.
 | `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — | no |
 | `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) | a path inside the project |
 | `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` | yes |
+| `EGRESS_SEAL_IGNORE` | Set inside the guest, through `EXTRA_ENV=EGRESS_SEAL_IGNORE=1`: start the agent under `shadow`/`enforce` although the boot-time self-test found the seal not holding, so the guest may reach the network past the proxy. For diagnosis; `EGRESS_POLICY=open` is the deliberate way. See [Egress policy](#egress-policy) | (unset) | through `EXTRA_ENV` |
 | `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Without it, each launch checks at boot that the guest cannot reach the host's loopback, and does not start the agent if it can. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` | no |
 | `HOST_LOOPBACK_PROBE_IGNORE` | Set inside the guest, through `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`: start the agent although the boot-time check reached the host's loopback (which `HOST_LOOPBACK=0` should have kept out of reach). For diagnosis; `HOST_LOOPBACK=1` is the deliberate way. See [Egress policy](#egress-policy) | (unset) | through `EXTRA_ENV` |
 | `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) | yes |

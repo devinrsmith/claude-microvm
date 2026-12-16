@@ -100,8 +100,8 @@ containerd 2.3.3.
 
 Things that cost time to rediscover when poking at container runtimes from inside the VM.
 
-- **Guest sudo is limited** to `systemctl`, `journalctl` and `poweroff` — no editing `/etc`, no
-  running `dockerd`/`nerdctl`/`ctr` as root.
+- **Guest sudo is limited** to `systemctl`, `journalctl`, `poweroff` and `vm-share-relieve` — no
+  editing `/etc`, no running `dockerd`/`nerdctl`/`ctr` as root.
 - **Socket access isn't the constraint; on-disk state is.** `/run/containerd/containerd.sock` is
   `srw-rw---- root:agent`, so clients connect fine, but
   `/run/containerd/io.containerd.runtime.v2.task/` and the snapshotter tree under
@@ -122,6 +122,6 @@ Things that cost time to rediscover when poking at container runtimes from insid
   first (`sudo systemctl start podman.socket`), or the CLI reports it can't connect and suggests
   `podman machine init`, which is a red herring here.
 - **Evaluating this flake inside the VM may fail.** The microvm.nix input's store path can vanish
-  from under a running VM (`does not exist`, while nix still considers it valid), and
-  `builtins.getFlake "/work"` trips over the `claude-vm.sock` socket in the repo root. Evaluate
-  on the host instead.
+  from under a running VM (`does not exist`, while nix still considers it valid). Evaluate on
+  the host then. (A `claude-vm.sock` in the repo root no longer gets in the way: QEMU's QMP
+  socket is in the launch's runtime dir.)

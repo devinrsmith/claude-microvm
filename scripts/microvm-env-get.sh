@@ -1,4 +1,5 @@
-# Read one key from the launcher's .microvm-env as data, never as code.
+# Read one key from the launcher's env file, /run/microvm/env in the guest,
+# as data, never as code.
 #
 #   microvm-env-get <env-file> <KEY>
 #
