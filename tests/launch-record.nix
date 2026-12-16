@@ -68,7 +68,7 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   deny_line='{"time":"t","level":"INFO","msg":"decision","kind":"connect","host":"evil.example.com","port":443,"path":"","decision":"deny","mode":"enforce"}'
   printf '%s\n' "$deny_line" >> "$(jq -r .egress.auditLog $R)"
   touch $HOLD; wait
-  if [ "$(cat $TMPDIR/sealed/rc)" = 0 ] && [ "$(jq -c '.ended | [.exitStatus, .timedOut, (.egressDecisions | type)]' $R)" = '[0,false,"object"]' ]; then
+  if [ "$(cat $TMPDIR/sealed/rc)" = 0 ] && [ "$(jq -c '.ended | [.exitStatus, .timedOut, .egressDecisions.complete]' $R)" = '[0,false,true]' ]; then
     ok "at exit ended has the exit status, timedOut false, and the egress decision counts"
   else bad "ended: $(jq -c .ended $R 2>/dev/null), rc $(cat $TMPDIR/sealed/rc)"; cat $TMPDIR/sealed/out >&2; fi
   if [ "$(jq -r .ended.egressVerdict.outcome $R)" = not-clean ] \
@@ -143,12 +143,16 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   done
   [ "$codes" = " 502 403 403" ] && ok "the budget reaches the proxy: a request that may have gone upstream spends it, the next and a batch are refused (403)" \
     || bad "budget statuses:$codes"
+  # The audit log reached its cap: the counts are what it holds, and say so.
+  printf '%s\n' '{"time":"t","level":"WARN","msg":"audit_log_capped","maxBytes":67108864}' >> "$(jq -r .egress.auditLog $R)"
   touch $TMPDIR/budget-release; wait $!
   kill $upstream_proxy; wait $upstream_proxy || true
   [ "$(cat $TMPDIR/budget/rc)" = 0 ] \
     && [ "$(jq -c '.ended.apiUsage | map([.prefix, .requests, .refused, .exhausted, .unknownUsage, (.tokens | add), .budget])' $R)" = '[["/anthropic",1,1,true,0,0,{"maxRequests":1,"maxTokens":5000}]]' ] \
     && [ "$(jq -r .ended.egressDecisions.overBudget $R)" = 1 ] \
-    && ok "at exit the record has what was spent, and the refusal counted" \
+    && [ "$(jq -c '.ended.egressDecisions | [.complete, .unlogged]' $R)" = '[false,0]' ] \
+    && grep -q "the audit log reached its cap" $TMPDIR/budget/out \
+    && ok "at exit the record has what was spent, and the refusal counted; a capped log's counts are marked incomplete" \
     || bad "budget at exit: rc $(cat $TMPDIR/budget/rc), $(jq -c '.ended | {apiUsage, egressDecisions}' $R)"
   grep -q '^api /anthropic: 1 requests, 0 tokens, 1 refused — budget spent$' $TMPDIR/budget/out \
     && grep -q '1 request(s) refused under the API budget' $TMPDIR/budget/out \
