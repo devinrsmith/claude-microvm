@@ -18,7 +18,12 @@
 #     describes it; two concurrent launches on one agent home keep their own;
 #     and it is gone after a normal exit, a failed VM, and a refusal before the
 #     VM starts. A missing runtime dir, or one too long for a socket path, is
-#     refused before any daemon starts.
+#     refused before any daemon starts;
+#   - MICROVM_CONTEXT, a file or directory, is copied to guest/context/ as it
+#     was at launch, read-only, with MICROVM_CONTEXT_DIR in the env file; two
+#     concurrent launches each get their own; anything but regular files and
+#     directories is refused before any daemon starts, and so is one that is,
+#     holds or lies in the launcher's own state.
 #
 # What this cannot show is virtiofsd's --readonly holding against a guest: that
 # needs a guest kernel on the other end of the socket. The flag is checked on
@@ -59,6 +64,11 @@ let
     {
       name = "the agent's shell sources ${envFile}";
       ok = lib.hasInfix "source ${envFile}" config.programs.bash.interactiveShellInit;
+    }
+    {
+      # The launcher writes this path into the env file and its contract.
+      name = "instance.contextDir is /run/microvm/context, where the launcher puts MICROVM_CONTEXT";
+      ok = instance.contextDir == "/run/microvm/context" && instance.dir == "/run/microvm";
     }
     {
       name = "the CA and nix DB imports read the share";
@@ -421,6 +431,255 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
      && grep -qF -- "-name $LONG-claude-vm" $L/qemu.sh; then
     ok "a 100-character MICROVM_NAME is used whole, with no cut"
   else bad "long name: rc $(cat $L/rc): $(jq -r .name $L/instance.json 2>/dev/null)"; cat $L/out >&2; fi
+
+  # --- MICROVM_CONTEXT ----------------------------------------------------------------
+  # Data the host hands one launch, copied onto its guest share as context/: a
+  # directory's contents as they are, hidden files and subdirectories
+  # included; a file under its own name.
+  C=$TMPDIR/ctx; mkdir -p $C/data/deep
+  echo 'review the parser' > $C/prompt.md
+  echo '{"task": 7}' > $C/data/task.json
+  echo nested > $C/data/deep/n.txt
+  echo hidden > $C/.hidden
+  launch ctxdir MICROVM_CONTEXT=$C
+  L=$TMPDIR/ctxdir
+  if [ "$(cat $L/rc)" = 0 ] && [ -e $L/started ] && diff -r $C $L/boot/context >&2; then
+    ok "MICROVM_CONTEXT=<dir>: its contents, hidden files and subdirectories included, are the guest share's context/"
+  else bad "context dir: rc $(cat $L/rc)"; cat $L/out >&2; ls -laR $L/boot >&2 || true; fi
+  ro=$(cd $L/boot/context && find . \( -type d ! -perm 1500 -o -type f ! -perm 1400 \) -printf '%p %m\n')
+  [ -z "$ro" ] && ok "...read-only like the rest of guest/ (files 0400, dirs 0500)" || bad "context not read-only: $ro"
+  grep -qx 'MICROVM_CONTEXT_DIR=/run/microvm/context' $L/boot/env \
+    && ok "...and the env file says where: MICROVM_CONTEXT_DIR=${instance.contextDir}" || { bad "no MICROVM_CONTEXT_DIR in env"; cat $L/boot/env >&2; }
+  [ "$(jq -r .context $L/instance.json)" = $C ] && ok "...and instance.json records the host path" \
+    || bad "instance.json context: $(jq -r .context $L/instance.json)"
+  grep -qF "env, nix DB snapshot, context; removed when the launch ends" $L/out \
+     && grep -qF "context: $C → /run/microvm/context (4 files, " $L/out \
+    && ok "...and the contract lists it, from where, and how much" || { bad "contract context row:"; grep -A3 'guest share' $L/out >&2; }
+  gone && ok "...and it goes with the instance dir" || bad "context launch left: $(left)"
+
+  launch ctxfile MICROVM_CONTEXT=$C/data/task.json
+  L=$TMPDIR/ctxfile
+  if [ "$(cat $L/rc)" = 0 ] && [ "$(ls -A $L/boot/context)" = task.json ] && cmp -s $C/data/task.json $L/boot/context/task.json; then
+    ok "MICROVM_CONTEXT=<file> lands as context/<its name>"
+  else bad "context file: rc $(cat $L/rc), context/ has: $(ls -A $L/boot/context 2>&1)"; cat $L/out >&2; fi
+  # A relative path is the launcher's working directory's.
+  launch ctxrel MICROVM_CONTEXT=../ctx/prompt.md
+  [ "$(cat $TMPDIR/ctxrel/rc)" = 0 ] && [ "$(jq -r .context $TMPDIR/ctxrel/instance.json)" = $C/prompt.md ] \
+    && [ -f $TMPDIR/ctxrel/boot/context/prompt.md ] \
+    && ok "...a relative path is taken from where the launcher runs" || { bad "relative context: rc $(cat $TMPDIR/ctxrel/rc)"; cat $TMPDIR/ctxrel/out >&2; }
+
+  # Without one, there is no context/, no MICROVM_CONTEXT_DIR, and instance.json says null.
+  if [ ! -e $TMPDIR/one/boot/context ] && ! grep -q MICROVM_CONTEXT_DIR $TMPDIR/one/boot/env \
+     && [ "$(jq -r .context $TMPDIR/one/instance.json)" = null ] && grep -qF 'MICROVM_CONTEXT=<file or dir>' $TMPDIR/one/out; then
+    ok "without MICROVM_CONTEXT: no context/, no MICROVM_CONTEXT_DIR, context null, and the contract says how"
+  else bad "a launch without context has some"; fi
+
+  # What the context is for: launches alike in everything else — one project,
+  # one agent home, at once — each with its own. And copied, not linked: the
+  # host changing its copy mid-launch changes nothing in the guest.
+  HOLD=$TMPDIR/ctx-release
+  cp -r $C $TMPDIR/ctx-live
+  mkdir $TMPDIR/ctx-other; echo 'write the docs' > $TMPDIR/ctx-other/prompt.md
+  launch ctxlive MICROVM_CONTEXT=$TMPDIR/ctx-live HOLD=$HOLD &
+  for _ in $(seq 1 300); do [ -e $TMPDIR/ctxlive/started ] && break; sleep 0.1; done
+  launch ctxother MICROVM_CONTEXT=$TMPDIR/ctx-other HOLD=$HOLD &
+  for _ in $(seq 1 300); do [ -e $TMPDIR/ctxother/started ] && break; sleep 0.1; done
+  echo 'something else' > $TMPDIR/ctx-live/prompt.md; touch $TMPDIR/ctx-live/added
+  touch $HOLD; wait
+  if [ -e $TMPDIR/ctxlive/started ] && [ -e $TMPDIR/ctxother/started ] \
+     && [ "$(cat $TMPDIR/ctxlive/exit/context/prompt.md)" = 'review the parser' ] \
+     && [ "$(cat $TMPDIR/ctxother/exit/context/prompt.md)" = 'write the docs' ] && [ ! -e $TMPDIR/ctxother/exit/context/data ]; then
+    ok "two concurrent launches on one project and agent home each read their own context"
+  else bad "concurrent contexts crossed, or the launches did not overlap"; cat $TMPDIR/ctxlive/out $TMPDIR/ctxother/out >&2; fi
+  [ ! -e $TMPDIR/ctxlive/exit/context/added ] \
+    && ok "...a snapshot: what the host changes after launch does not reach the guest" || bad "the context followed the host's changes"
+  gone || bad "concurrent context launches left: $(left)"
+
+  # What cannot be data is refused before anything starts.
+  mkdir -p $TMPDIR/ctx-link $TMPDIR/ctx-fifo
+  ln -s /etc/passwd $TMPDIR/ctx-link/passwd
+  mkfifo $TMPDIR/ctx-fifo/pipe
+  refused=0
+  for case in "$TMPDIR/absent:does not exist" "$TMPDIR/ctx-link:passwd" "$TMPDIR/ctx-fifo:pipe" "$TMPDIR/ctx-fifo/pipe:not a regular file"; do
+    p=''${case%%:*}; want=''${case#*:}
+    launch ctxbad MICROVM_CONTEXT=$p
+    if [ "$(cat $TMPDIR/ctxbad/rc)" != 0 ] && grep -qF "$want" $TMPDIR/ctxbad/out && grep -q '^error: MICROVM_CONTEXT=' $TMPDIR/ctxbad/out \
+       && [ -z "$(find $TMPDIR/ctxbad -name '*.args')" ] && gone; then
+      refused=$((refused + 1))
+    else bad "MICROVM_CONTEXT=$p was not refused before any daemon"; cat $TMPDIR/ctxbad/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxbad; rm -rf $TMPDIR/ctxbad
+  done
+  [ $refused = 4 ] && ok "a missing context, or one holding a symlink or a FIFO, or a FIFO itself, is refused before any daemon starts"
+
+  # The launcher's own state is not data to hand a guest: every launch's env file
+  # (API keys) is in the runtime root, every agent home in the data dir, either
+  # way round, as for an extra share.
+  XDG_DATA_HOME_D=$HOME/.local/share/claude-microvm
+  mkdir -p $XDG_DATA_HOME_D/sub $ROOT/vms
+  refused=0
+  for case in "$ROOT:is inside $XDG_RUNTIME_DIR/claude-microvm" "$ROOT/vms:is inside $XDG_RUNTIME_DIR/claude-microvm" \
+              "$XDG_RUNTIME_DIR:contains $XDG_RUNTIME_DIR/claude-microvm" "$HOME/.local/share:contains $XDG_DATA_HOME_D" \
+              "$XDG_DATA_HOME_D:contains $XDG_DATA_HOME_D" "$XDG_DATA_HOME_D/sub:is inside $XDG_DATA_HOME_D" \
+              "$AGENT_HOME:is inside $AGENT_HOME"; do
+    p=''${case%%:*}; want=''${case#*:}
+    launch ctxstate MICROVM_CONTEXT=$p
+    if [ "$(cat $TMPDIR/ctxstate/rc)" != 0 ] && grep -qF "$want, this launcher's state" $TMPDIR/ctxstate/out \
+       && [ -z "$(find $TMPDIR/ctxstate -name '*.args')" ]; then
+      refused=$((refused + 1))
+    else bad "MICROVM_CONTEXT=$p was not refused as the launcher's state ($want)"; cat $TMPDIR/ctxstate/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxstate; rm -rf $TMPDIR/ctxstate
+  done
+  [ $refused = 7 ] && ok "a context that is, holds or lies in the launcher's state (runtime root, data dir, agent home) is refused before any daemon starts"
+
+  # How much of the runtime tmpfs one launch may take is a choice, not an accident.
+  mkdir -p $TMPDIR/ctx-big; head -c 2097152 /dev/zero > $TMPDIR/ctx-big/data
+  launch ctxbig MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=1
+  # The size reported is du's, which depends on the filesystem: work out the
+  # figure the way the launcher does, rather than assume 2 MiB.
+  _mib=$(( ($(du -sk -- $TMPDIR/ctx-big | cut -f1) + 1023) / 1024 ))
+  if [ "$(cat $TMPDIR/ctxbig/rc)" != 0 ] && grep -qF "takes $_mib MiB; the limit is 1 MiB (MICROVM_CONTEXT_MAX)" $TMPDIR/ctxbig/out \
+     && [ -z "$(find $TMPDIR/ctxbig -name '*.args')" ] && gone; then
+    ok "a context over MICROVM_CONTEXT_MAX is refused with the size found, before any daemon"
+  else bad "an oversize context was not refused"; cat $TMPDIR/ctxbig/out >&2; fi
+  launch ctxbig2 MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=4
+  [ "$(cat $TMPDIR/ctxbig2/rc)" = 0 ] && [ "$(stat -c %s $TMPDIR/ctxbig2/boot/context/data)" = 2097152 ] \
+    && ok "...and one under it is taken" || { bad "a context under the limit was refused"; cat $TMPDIR/ctxbig2/out >&2; }
+  # The default is 32 MiB.
+  mkdir -p $TMPDIR/ctx-huge; head -c 35651584 /dev/zero > $TMPDIR/ctx-huge/data
+  launch ctxhuge MICROVM_CONTEXT=$TMPDIR/ctx-huge
+  _mib=$(( ($(du -sk -- $TMPDIR/ctx-huge | cut -f1) + 1023) / 1024 ))
+  grep -qF "takes $_mib MiB; the limit is 32 MiB (MICROVM_CONTEXT_MAX)" $TMPDIR/ctxhuge/out && [ "$(cat $TMPDIR/ctxhuge/rc)" != 0 ] \
+    && ok "...by default 32 MiB" || { bad "no default limit of 32 MiB"; cat $TMPDIR/ctxhuge/out >&2; }
+  rm -rf $TMPDIR/ctx-huge
+
+  # What is judged is the copy, not only the source at the start: a launch can wait
+  # (a prompt, the nix DB backup) between the two. A cp shim on PATH changes the
+  # source just before the real cp runs, as an edit at that moment would.
+  mkdir -p $TMPDIR/shim
+  cat > $TMPDIR/shim/cp <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  [ -z "''${SWAP_ENTRY:-}" ] || { rm -f "$SWAP_ENTRY"; ln -s /etc/passwd "$SWAP_ENTRY"; }
+  # ...or for a FIFO, which a cp that opens it waits on for a writer: a timeout
+  # makes that a failure, not a stall.
+  [ -z "''${SWAP_FIFO:-}" ] || { rm -f "$SWAP_FIFO"; ${pkgs.coreutils}/bin/mkfifo "$SWAP_FIFO"; }
+  ${pkgs.coreutils}/bin/timeout 20 ${pkgs.coreutils}/bin/cp "$@"
+  rc=$?
+  # ...or leaves what it copied without the owner's read bit, as a copy of a file
+  # of another user's with mode 0004 does.
+  for d; do :; done
+  if [ -n "''${CRIPPLE_COPY:-}" ] && [ "''${d%/guest/context/}" != "$d" ]; then
+    find "$d" -type f -exec chmod 004 {} +
+    find "$d" -depth -mindepth 1 -type d -exec chmod 001 {} +
+  fi
+  exit $rc
+  EOF
+  chmod +x $TMPDIR/shim/cp
+  mkdir -p $TMPDIR/ctx-race; echo 'review the parser' > $TMPDIR/ctx-race/prompt.md
+  for case in "dir:$TMPDIR/ctx-race:$TMPDIR/ctx-race/prompt.md" "file:$TMPDIR/ctx-race/prompt.md:$TMPDIR/ctx-race/prompt.md"; do
+    IFS=: read -r kind p entry <<< "$case"
+    launch ctxrace MICROVM_CONTEXT=$p SWAP_ENTRY=$entry PATH=$TMPDIR/shim:$PATH
+    # (The work and agent-home daemons are already up by the copy; the guest share's is not.)
+    if [ "$(cat $TMPDIR/ctxrace/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxrace/out \
+       && [ ! -e $TMPDIR/ctxrace/started ] && [ -z "$(find $TMPDIR/ctxrace -name '*-guest.args')" ] && gone \
+       && ! grep -rqF 'root:' $TMPDIR/ctxrace/boot 2>/dev/null; then
+      ok "a $kind context whose entry became a symlink after the check is refused from the copy, before the guest share is served"
+    else bad "a $kind context swapped for a symlink was not refused: rc $(cat $TMPDIR/ctxrace/rc)"; cat $TMPDIR/ctxrace/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxrace; rm -rf $TMPDIR/ctxrace
+    chmod -R u+w $TMPDIR/ctx-race; rm -f $TMPDIR/ctx-race/prompt.md
+    echo 'review the parser' > $TMPDIR/ctx-race/prompt.md   # (the swap replaced it)
+  done
+  mkdir -p $TMPDIR/ctx-modes/sub; echo one > $TMPDIR/ctx-modes/a.txt; echo two > $TMPDIR/ctx-modes/sub/b.txt
+  launch ctxmodes MICROVM_CONTEXT=$TMPDIR/ctx-modes CRIPPLE_COPY=1 PATH=$TMPDIR/shim:$PATH
+  if [ "$(cat $TMPDIR/ctxmodes/rc)" = 0 ] && [ "$(cat $TMPDIR/ctxmodes/boot/context/sub/b.txt 2>/dev/null)" = two ] \
+     && [ "$(stat -c %a $TMPDIR/ctxmodes/boot/context/a.txt)" = 1400 ] && [ "$(stat -c %a $TMPDIR/ctxmodes/boot/context/sub)" = 1500 ]; then
+    ok "a copy that came out without the owner's read bit is readable, and read-only, on the share"
+  else bad "an unreadable copy reached the share"; cat $TMPDIR/ctxmodes/out >&2; ls -lR $TMPDIR/ctxmodes/boot/context >&2; fi
+  for v in 0 abc -1; do
+    launch ctxmax MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=$v
+    if [ "$(cat $TMPDIR/ctxmax/rc)" != 0 ] && grep -qF 'MICROVM_CONTEXT_MAX must be a positive integer (MiB)' $TMPDIR/ctxmax/out; then :
+    else bad "MICROVM_CONTEXT_MAX=$v was not refused"; cat $TMPDIR/ctxmax/out >&2; fi
+  done
+
+  # --- the review of the copy ---
+  # A limit of 010 is ten, not octal eight: a 9 MiB context is under it.
+  mkdir -p $TMPDIR/ctx-nine; head -c 9437184 /dev/zero > $TMPDIR/ctx-nine/data
+  launch ctxoct MICROVM_CONTEXT=$TMPDIR/ctx-nine MICROVM_CONTEXT_MAX=010
+  [ "$(cat $TMPDIR/ctxoct/rc)" = 0 ] && [ "$(stat -c %s $TMPDIR/ctxoct/boot/context/data)" = 9437184 ] \
+    && ok "MICROVM_CONTEXT_MAX=010 is ten MiB, not octal eight" || { bad "MICROVM_CONTEXT_MAX=010 refused a 9 MiB context"; cat $TMPDIR/ctxoct/out >&2; }
+
+  # A file named with a newline is one file, in the contract and in the record.
+  mkdir -p $TMPDIR/ctx-nl; echo x > "$TMPDIR/ctx-nl/$(printf 'a\nb')"
+  launch ctxnl MICROVM_CONTEXT=$TMPDIR/ctx-nl
+  grep -qF -- '(1 file,' $TMPDIR/ctxnl/out && [ "$(cat $TMPDIR/ctxnl/rc)" = 0 ] \
+    && ok "a file name with a newline is counted once" || { bad "newline file counted wrongly"; grep -F context $TMPDIR/ctxnl/out >&2; }
+
+  # Hardlinks count once in what the limit measures (du), so they stay hardlinks
+  # in the copy: 40 names for one 1 MiB file take 1 MiB, not 40, within a 2 MiB limit.
+  mkdir -p $TMPDIR/ctx-links; head -c 1048576 /dev/zero > $TMPDIR/ctx-links/f0
+  for i in $(seq 1 39); do ln $TMPDIR/ctx-links/f0 $TMPDIR/ctx-links/f$i; done
+  launch ctxlinks MICROVM_CONTEXT=$TMPDIR/ctx-links MICROVM_CONTEXT_MAX=2
+  if [ "$(cat $TMPDIR/ctxlinks/rc)" = 0 ] && [ "$(stat -c %h $TMPDIR/ctxlinks/boot/context/f0)" = 40 ] \
+     && [ "$(stat -c %i $TMPDIR/ctxlinks/boot/context/f0)" != "$(stat -c %i $TMPDIR/ctx-links/f0)" ]; then
+    ok "hardlinks stay hardlinks within the copy, and never to the source"
+  else bad "a hardlinked context was expanded or linked to the source"; cat $TMPDIR/ctxlinks/out >&2; fi
+
+  # A file replaced by a FIFO is refused from the copy, not waited on.
+  mkdir -p $TMPDIR/ctx-fifo; echo hi > $TMPDIR/ctx-fifo/prompt.md
+  launch ctxfifo MICROVM_CONTEXT=$TMPDIR/ctx-fifo/prompt.md SWAP_FIFO=$TMPDIR/ctx-fifo/prompt.md PATH=$TMPDIR/shim:$PATH
+  if [ "$(cat $TMPDIR/ctxfifo/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxfifo/out \
+     && [ -z "$(find $TMPDIR/ctxfifo -name '*-guest.args')" ] && gone; then
+    ok "a file context that became a FIFO is refused, not read"
+  else bad "a file context replaced by a FIFO: rc $(cat $TMPDIR/ctxfifo/rc)"; cat $TMPDIR/ctxfifo/out >&2; fi
+  rm -f $TMPDIR/ctx-fifo/prompt.md
+
+  # An ancestor of the path swapped for a symlink between the check and the copy
+  # (the mkdir of the copy's directory is the moment, here) is not followed into
+  # the host's files; the copy is read from the directory entered, and that must
+  # be where the path resolved.
+  cat > $TMPDIR/shim/mkdir <<'EOF'
+  #!${pkgs.bash}/bin/bash
+  for d; do :; done
+  if [ -n "''${SWAP_ANCESTOR:-}" ] && [ "''${d%/guest/context}" != "$d" ]; then
+    mv "$SWAP_ANCESTOR" "$SWAP_ANCESTOR.orig"; ln -s "$SWAP_TARGET" "$SWAP_ANCESTOR"
+  fi
+  exec ${pkgs.coreutils}/bin/mkdir "$@"
+  EOF
+  chmod +x $TMPDIR/shim/mkdir
+  mkdir -p $TMPDIR/anc/inner $TMPDIR/hostonly/inner
+  echo benign > $TMPDIR/anc/inner/prompt.md; echo hostonly-secret > $TMPDIR/hostonly/inner/prompt.md
+  for case in "dir:$TMPDIR/anc/inner" "file:$TMPDIR/anc/inner/prompt.md"; do
+    kind=''${case%%:*}; p=''${case#*:}
+    launch ctxanc MICROVM_CONTEXT=$p SWAP_ANCESTOR=$TMPDIR/anc SWAP_TARGET=$TMPDIR/hostonly PATH=$TMPDIR/shim:$PATH
+    if [ "$(cat $TMPDIR/ctxanc/rc)" != 0 ] && grep -qF 'changed while the launch was starting' $TMPDIR/ctxanc/out \
+       && [ -z "$(find $TMPDIR/ctxanc -name '*-guest.args')" ] && gone \
+       && ! grep -rqF 'hostonly-secret' $TMPDIR/ctxanc/boot 2>/dev/null; then
+      ok "a $kind context whose ancestor became a symlink is not followed into host files"
+    else bad "a $kind context with a swapped ancestor: rc $(cat $TMPDIR/ctxanc/rc)"; cat $TMPDIR/ctxanc/out >&2; fi
+    chmod -R u+w $TMPDIR/ctxanc; rm -rf $TMPDIR/ctxanc
+    rm -f $TMPDIR/anc; mv $TMPDIR/anc.orig $TMPDIR/anc
+  done
+
+  # Under a directory the guest can write, the path as given and as resolved must be
+  # in it together: the guest can leave a symlink in the path's place for the next
+  # launch to follow to the host's files, which pass every other check.
+  mkdir -p $WORK_DIR/realctx; echo fine > $WORK_DIR/realctx/prompt.md
+  ln -s $TMPDIR/hostonly $WORK_DIR/ctxlink; ln -s $TMPDIR/hostonly $WORK_DIR/up
+  ln -s $TMPDIR/hostonly $AGENT_HOME/ctxlink
+  refused=0
+  for p in $WORK_DIR/ctxlink $WORK_DIR/up/inner $AGENT_HOME/ctxlink; do
+    launch ctxwr MICROVM_CONTEXT=$p
+    if [ "$(cat $TMPDIR/ctxwr/rc)" != 0 ] && grep -qF 'which the guest can write' $TMPDIR/ctxwr/out \
+       && [ -z "$(find $TMPDIR/ctxwr -name '*.args')" ]; then refused=$((refused + 1))
+    else bad "MICROVM_CONTEXT=$p (a symlink out of a guest-writable directory) was not refused"; cat $TMPDIR/ctxwr/out >&2; fi
+  done
+  [ $refused = 3 ] && ok "a context under a guest-writable directory that resolves out of it is refused, through the path or an ancestor"
+  ln -s $WORK_DIR/realctx $WORK_DIR/alias
+  launch ctxok1 MICROVM_CONTEXT=$WORK_DIR/realctx
+  launch ctxok2 MICROVM_CONTEXT=$WORK_DIR/alias
+  [ "$(cat $TMPDIR/ctxok1/rc)" = 0 ] && [ "$(cat $TMPDIR/ctxok2/rc)" = 0 ] \
+    && [ "$(cat $TMPDIR/ctxok2/boot/context/prompt.md)" = fine ] \
+    && ok "...while a path that stays inside it, a symlink within it included, is taken" || { bad "a context inside the work dir was refused"; cat $TMPDIR/ctxok1/out $TMPDIR/ctxok2/out >&2; }
+  rm -rf $WORK_DIR/realctx $WORK_DIR/ctxlink $WORK_DIR/up $WORK_DIR/alias $AGENT_HOME/ctxlink
 
   # --- failure paths ----------------------------------------------------------------
   launch crash QEMU_RC=3

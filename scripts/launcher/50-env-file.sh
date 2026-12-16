@@ -18,6 +18,11 @@
         # overlay.
         echo "WORKSPACE_GUARD=${WORKSPACE_GUARD:-}" >> "$INSTANCE_ENV"
         echo "WORKSPACE_MODE=$WORKSPACE_MODE" >> "$INSTANCE_ENV"
+        # Where MICROVM_CONTEXT is in the guest, set only when there is one,
+        # so its presence alone says whether this launch was given any.
+        if [ -n "$CONTEXT" ]; then
+          echo "MICROVM_CONTEXT_DIR=/run/microvm/context" >> "$INSTANCE_ENV"
+        fi
         # Read by microvm-policy's host-loopback-probe (after v0.8.1): where the
         # canary above would be, were the gateway still the host's loopback.
         # Each must not connect; the agent does not start if one does.
@@ -149,3 +154,53 @@
             || rm -f "$INSTANCE_GUEST/nix-db.sqlite"
         fi
 
+
+        # MICROVM_CONTEXT (checked at the top): a copy, not a link to the host
+        # path, so what the guest reads is what was there at launch, and
+        # stays this launch's alone while it runs; it goes with the instance
+        # dir. The runtime dir is tmpfs, so it costs the host memory.
+        #
+        # The top's checks are of the source, and the source may change while
+        # the launch waits (a prompt, the nix DB backup): what reaches the
+        # guest is what is judged, on the copy, which only the launcher writes.
+        #  - -P keeps a symlink a symlink, whichever it is, and -R a FIFO a
+        #    FIFO, for that check to find (a plain cp would open a FIFO and
+        #    wait for a writer).
+        #  - The copy reads from a directory entered first: `cd -P` and a
+        #    check that it is still where it was resolved to, so an ancestor
+        #    swapped for a symlink in the meantime is not followed into host
+        #    files. What is copied is then the entries of that directory.
+        #  - --preserve=links keeps hardlinks as hardlinks within the copy
+        #    (never to the source), as du counted them: otherwise 40 names for
+        #    one file would take 40 times its size, before the check below.
+        if [ -n "$CONTEXT" ]; then
+          mkdir -m 700 "$INSTANCE_GUEST/context"
+          if [ -d "$CONTEXT" ]; then _CTX_DIR="$CONTEXT"; _CTX_SRC="."; else _CTX_DIR="$(dirname "$CONTEXT")"; _CTX_SRC="$(basename "$CONTEXT")"; fi
+          _CTX_RC=0
+          ( cd -P -- "$_CTX_DIR" 2>/dev/null && [ "$(pwd -P)" = "$_CTX_DIR" ] || exit 97
+            cp -R -P --preserve=links -- "$_CTX_SRC" "$INSTANCE_GUEST/context/" ) || _CTX_RC=$?
+          if [ "$_CTX_RC" = 97 ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: $_CTX_DIR is no longer where it was" >&2
+            exit 1
+          elif [ "$_CTX_RC" != 0 ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT could not be copied" >&2
+            exit 1
+          fi
+          # A copy keeps its source's modes, which may leave the owner (the
+          # launcher, to whom the guest's agent is mapped) unable to read it:
+          # a file of another user's with mode 0004 passed the check at the
+          # top, and the pass below only takes permissions away.
+          chmod -R u+rwX -- "$INSTANCE_GUEST/context"
+          _CONTEXT_ODD="$(find "$INSTANCE_GUEST/context" -mindepth 1 ! -type f ! -type d -printf '  %P\n' | head -n 5 || true)"
+          if [ -n "$_CONTEXT_ODD" ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: it now holds" >&2
+            echo "       something other than regular files and directories, e.g.:" >&2
+            printf '%s\n' "$_CONTEXT_ODD" >&2
+            exit 1
+          fi
+          _CONTEXT_KIB="$(du -sk -- "$INSTANCE_GUEST/context" | cut -f1)"
+          if [ "$_CONTEXT_KIB" -gt $((_CONTEXT_MAX * 1024)) ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT changed while the launch was starting: it now takes $(((_CONTEXT_KIB + 1023) / 1024)) MiB; the limit is $_CONTEXT_MAX MiB (MICROVM_CONTEXT_MAX)." >&2
+            exit 1
+          fi
+        fi

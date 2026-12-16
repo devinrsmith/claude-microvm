@@ -83,6 +83,13 @@ let
       docDefault = "(`claude_microvm` / `claude-microvm`)";
       help = "The prefix of the launch's systemd units and runtime directory.";
       doc = "Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces)"; }
+    { name = "MICROVM_CONTEXT"; type = "path"; check = "launcher"; sources = "project-path";
+      docDefault = "(none)";
+      help = "A host file or directory copied, read-only, to /run/microvm/context for this launch alone.";
+      doc = "Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state, and under a directory the guest can write it must stay there once resolved — see [Per-launch context](#per-launch-context)"; }
+    { name = "MICROVM_CONTEXT_MAX"; type = "int"; min = 1; unit = "MiB"; default = "32"; sources = "any";
+      help = "The most a MICROVM_CONTEXT may take, in MiB.";
+      doc = "Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context)"; }
     { name = "WORK_CACHE"; type = "enum"; values = [ "auto" "always" "never" "metadata" ]; default = "auto"; sources = "any";
       help = "virtiofsd's cache policy for /work.";
       doc = "virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching)"; }

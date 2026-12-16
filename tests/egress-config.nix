@@ -195,6 +195,11 @@ pkgs.runCommand "egress-config" { nativeBuildInputs = [ pkgs.jq pkgs.curl pkgs.g
   cp key.json w/key.json
   jq --arg f "$PWD/w/key.json" '.[1].credential.file = $f' eps.json > inwork.json
   refused "credential.file $PWD/w/key.json is inside WORK_DIR=$PWD/w, in the guest's reach" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/inwork.json FORGE_TOKEN=x
+  # ...and the context is the guest's to read, whole.
+  mkdir -p ctx; cp key.json ctx/key.json
+  jq --arg f "$PWD/ctx/key.json" '.[1].credential.file = $f' eps.json > inctx.json
+  refused "credential.file $PWD/ctx/key.json is inside MICROVM_CONTEXT=$PWD/ctx, in the guest's reach" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/inctx.json FORGE_TOKEN=x MICROVM_CONTEXT=$PWD/ctx
+  refused "credential.file $PWD/ctx/key.json is MICROVM_CONTEXT=$PWD/ctx/key.json itself, in the guest's reach" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/inctx.json FORGE_TOKEN=x MICROVM_CONTEXT=$PWD/ctx/key.json
   refused "forge: credential.env FORGE_TOKEN is not set" EGRESS_POLICY=shadow EGRESS_ENDPOINTS=$PWD/eps.json
   jq '.[1].credential.file = "/nonexistent/key.json"' eps.json > nokey.json
   refused "reg-1: credential.file /nonexistent/key.json is not a readable file" EGRESS_POLICY=enforce EGRESS_ENDPOINTS=$PWD/nokey.json FORGE_TOKEN=x

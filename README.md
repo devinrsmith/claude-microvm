@@ -421,7 +421,7 @@ Each launch keeps what is its alone in one directory under the runtime dir:
 $XDG_RUNTIME_DIR/claude-microvm/          one root for every flavor; microvm-<ns>/ under MICROVM_NAMESPACE
   vms/<id>/                               this launch; owner-only; <id> is 12 hex digits
     guest/                                exported read-only at /run/microvm
-      env  ca-certs/  nix-db.sqlite
+      env  ca-certs/  nix-db.sqlite  context/
     instance.json                         what this launch is (see below)
     lock                                  held while the launch runs
     qmp.sock                              QEMU's QMP control socket
@@ -440,6 +440,7 @@ project and writable from each guest:
 | `/run/microvm/ca-certs/` | `EXTRA_CA_CERTS` |
 | `/run/microvm/nix-db.sqlite` | the snapshot of the host's Nix database the guest imports at boot |
 | `/run/microvm/gitconfig` | `EGRESS_ENDPOINTS` with `git: true`: the URL rewrites, installed to `/run/microvm-gitconfig`, which `/etc/gitconfig` includes |
+| `/run/microvm/context/` | `MICROVM_CONTEXT`, when given: data for this launch alone — see [Per-launch context](#per-launch-context) |
 
 Its virtiofsd runs with `--readonly`, so nothing in the guest — root included —
 can change these files, and two VMs on the same project each see only their
@@ -471,7 +472,7 @@ and units:
 jq . "$XDG_RUNTIME_DIR"/claude-microvm/vms/*/instance.json
 # {"version":1,"pid":…,"flavor":"claude","name":…,"vmId":…,"id":…,"started":…,
 #  "work":…,"agentHome":…,"guest":…,"guestMount":"/run/microvm",
-#  "egressPolicy":"open","namespace":null,
+#  "egressPolicy":"open","context":null,"namespace":null,
 #  "sockets":{"qmp":…,"work":…,"agentHome":…,"guest":…},
 #  "slice":"claude_microvm.slice",
 #  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null,
@@ -563,6 +564,7 @@ It is written just before the VM boots and completed when the launch ends:
 | `id`, `flavor`, `booted` | the launch ID, the flavor, when the VM started |
 | `workspace` | `dir`, `mode` (`passthrough`/`ephemeral`), `guard` |
 | `agentHome` | `dir`, `mode` (`persistent`/`ephemeral`) |
+| `context` | the [`MICROVM_CONTEXT`](#per-launch-context) given: `path` (on the host), and `files` and `bytes` of the copy the guest reads; `null` without one |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
 | `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
 | `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost`, always `false` since the launcher stopped evaluating dev shells on the host, kept so that readers of the record go on working |
@@ -750,6 +752,88 @@ default is `<agent>-microvm/by-name/<name>/home` — not the per-project
 
 Names need not be unique otherwise: the launch ID is what keeps launches
 apart.
+
+### Per-launch context
+
+`MICROVM_CONTEXT` hands one launch data of its own — a prompt, a task
+description, structured input — that the guest finds at
+`/run/microvm/context/`. It is what sets apart launches that share everything
+else: several VMs on one project and one agent home, at once, each given a
+different job.
+
+```sh
+# A directory: its contents, as they are
+mkdir -p ctx-a ctx-b
+echo 'Review the parser for error handling.' > ctx-a/prompt.md
+echo '{"role": "reviewer", "paths": ["src/parser"]}' > ctx-a/task.json
+echo 'Write the missing docs for src/parser.' > ctx-b/prompt.md
+MICROVM_CONTEXT=ctx-a NO_PAUSE=1 microvm-run &
+MICROVM_CONTEXT=ctx-b NO_PAUSE=1 microvm-run &
+
+# A file: under its own name
+MICROVM_CONTEXT=./prompt.md microvm-run      # → /run/microvm/context/prompt.md
+```
+
+In the guest:
+
+```sh
+$ echo "$MICROVM_CONTEXT_DIR"
+/run/microvm/context
+$ ls "$MICROVM_CONTEXT_DIR"
+prompt.md  task.json
+```
+
+- **What the guest gets.** A directory's contents, hidden files and
+  subdirectories included, land in `context/` as they are; a file lands there
+  under its own name. `MICROVM_CONTEXT_DIR` is in the agent's environment
+  (from `/run/microvm/env`) only when the launch was given a context, so its
+  presence says whether there is one. The guest's NixOS modules can name the
+  path as `config.claude-vm.instance.contextDir`.
+- **Read-only, and this launch's alone.** It is on the
+  [guest share](#per-launch-instance-directory), so nothing in the guest can
+  change it, and no other launch sees it — unlike agent home or `/work`, which
+  every launch on the project shares.
+- **A copy, taken at launch.** Changing the host's files afterwards does not
+  reach a running guest, and the copy goes with the instance directory when
+  the launch ends. It lives in the runtime dir, which is tmpfs: it costs host
+  memory for as long as the VM runs, so it is for prompts and task data, not
+  datasets — put those in the project. What one launch may take is
+  `MICROVM_CONTEXT_MAX`, in MiB (default `32`, as `VM_MEM` and `VM_STORE_SIZE`
+  are): a larger context is refused, with the size found, before anything is
+  copied.
+- **Refused, not skipped.** A path that does not exist or cannot be read, or a
+  directory holding anything but regular files and directories — a symlink, a
+  FIFO, a socket, a device — stops the launch before anything starts. A
+  launch without its context is not the launch that was asked for. (A symlink
+  would also mean something else in the guest, which resolves it against its
+  own filesystem.) The path itself may be a symlink; it is resolved. The same
+  is judged again on the copy, which only the launcher writes, just before the
+  guest share is exported, so a path that changes while the launch starts is
+  refused too, not handed over as it then was. The copy is read from the
+  directory as entered once (`cd -P`, checked to be where the path resolved),
+  so an ancestor swapped for a symlink meanwhile is not followed; hardlinks
+  stay hardlinks within the copy, so it takes what the limit measured.
+- **Where the path is.** A path under a directory the guest can write
+  (`WORK_DIR`, the agent home, the data directory, a writable share) must
+  resolve to somewhere under it too. Otherwise a symlink the guest left in
+  its place — to `~/.ssh`, say, which holds nothing of the launcher's and
+  only regular files — would be followed by the next launch. Name the real
+  path.
+- **Not the launcher's own state.** The context may not be, contain or lie in
+  what the launcher keeps: the runtime roots (every running launch's env file,
+  API keys included), the data directory (every agent home, sign-ins included),
+  or an explicit `AGENT_HOME` and the directories beside it. The checks are an
+  extra share's, both ways. For the same reason an
+  [`EGRESS_ENDPOINTS`](#user-defined-endpoints-egress_endpoints) `credential.file` may not be
+  inside the context, or be it.
+- **Visible.** The session contract lists it on the guest-share row — from
+  where, how many files, how big — and `instance.json` records the host path
+  as `context` (`null` without one).
+
+How the agent is told to use the context is up to whoever launches it: point
+it there from `AGENTS_ARGS` (`-p "Your task is in /run/microvm/context/prompt.md"`),
+from an instruction file in the project or agent home, or from a tool the
+agent runs.
 
 ### Sandboxing
 
@@ -1450,6 +1534,8 @@ protection there, is refused.
 | `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — | a path inside the project |
 | `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name | yes |
 | `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) | yes |
+| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state, and under a directory the guest can write it must stay there once resolved — see [Per-launch context](#per-launch-context) | (none) | a path inside the project |
+| `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context) | `32` | yes |
 | `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` | yes |
 | `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) | a path inside the project |
 | `VM_MEM` | VM memory in MB | `8192` | yes |

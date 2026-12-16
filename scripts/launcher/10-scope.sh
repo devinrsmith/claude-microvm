@@ -159,6 +159,90 @@
         # schema cannot say (paths, files, formats of their own, settings that
         # must or must not go together) is checked below, by hand.
         _settings_checks
+        # --- Context ---
+        # MICROVM_CONTEXT is data the host hands this one launch — a prompt, a
+        # task description, structured input — for its guest alone to find,
+        # read-only, at /run/microvm/context. It is what tells apart launches
+        # that share everything else: the same project, the same agent home,
+        # the same image. A file lands there under its own name; a
+        # directory's contents land there as they are. Copied into the guest
+        # share just before it is exported (see "Guest share"), so the guest
+        # sees it as it was at launch.
+        #
+        # Checked here, before anything starts: a launch whose context is
+        # missing is not the launch that was asked for, so it is refused
+        # rather than run without. Only regular files and directories are
+        # taken. A symlink would mean one thing on the host and another in
+        # the guest, which resolves it against its own filesystem; anything
+        # else (a FIFO, a socket, a device) is not data that can be copied.
+        CONTEXT=""
+        if [ -n "${MICROVM_CONTEXT:-}" ]; then
+          if ! CONTEXT="$(realpath -e -- "$MICROVM_CONTEXT" 2>/dev/null)"; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT does not exist" >&2
+            exit 1
+          fi
+          # Where the path is, not only where it leads. Under a directory the
+          # guest can write, the guest can put a symlink in the path's place
+          # between launches, and the resolved path is then wherever it
+          # pointed (~/.ssh, say), which passes every check on its own: so
+          # the path as given and the path resolved must be in the same
+          # directory. Compared against each directory both as named and as
+          # resolved.
+          _CTX_GIVEN="$(realpath -sm -- "$MICROVM_CONTEXT")"
+          _CTX_WRITABLE=("${WORK_DIR:-$(pwd)}" "${XDG_DATA_HOME:-$HOME/.local/share}/@av:dataDirName@")
+          if [ -n "${AGENT_HOME:-}" ]; then _CTX_WRITABLE+=("$AGENT_HOME"); fi
+          for _v in @av:writableShareVars@; do
+            if [ -n "${!_v:-}" ]; then _CTX_WRITABLE+=("${!_v}"); fi
+          done
+          for _g in "${_CTX_WRITABLE[@]}"; do
+            _gr="$(realpath -m -- "$_g")"
+            _gl="$(realpath -sm -- "$_g")"
+            case "$_CTX_GIVEN/" in "${_gr%/}"/*|"${_gl%/}"/*)
+              case "$CONTEXT/" in "${_gr%/}"/*) ;; *)
+                echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT is under $_g, which the guest can write, but resolves to $CONTEXT, outside it" >&2
+                echo "       (a symlink there is the guest's to place); name the real path." >&2
+                exit 1 ;;
+              esac ;;
+            esac
+          done
+          if [ -d "$CONTEXT" ]; then
+            # head ends each listing early; `|| true` keeps find's SIGPIPE from
+            # failing the assignment under pipefail.
+            _CONTEXT_ODD="$(find "$CONTEXT" -mindepth 1 ! -type f ! -type d -printf '  %P\n' 2>/dev/null | head -n 5 || true)"
+            if [ -n "$_CONTEXT_ODD" ]; then
+              echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT holds something other than regular files and" >&2
+              echo "       directories (symlinks, FIFOs, sockets, devices are not copied), e.g.:" >&2
+              printf '%s\n' "$_CONTEXT_ODD" >&2
+              exit 1
+            fi
+            _CONTEXT_UNREADABLE="$(find "$CONTEXT" \( -type f ! -readable -o -type d ! \( -readable -executable \) \) -printf '  %p\n' 2>/dev/null | head -n 5 || true)"
+            if [ -n "$_CONTEXT_UNREADABLE" ]; then
+              echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT has entries this user cannot read, e.g.:" >&2
+              printf '%s\n' "$_CONTEXT_UNREADABLE" >&2
+              exit 1
+            fi
+          elif [ ! -f "$CONTEXT" ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT is not a regular file or a directory" >&2
+            exit 1
+          elif [ ! -r "$CONTEXT" ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT is not readable" >&2
+            exit 1
+          fi
+          # The copy lives in the runtime dir, which is tmpfs: memory that every
+          # launch and the user's session share. How much of it one launch may
+          # take is a deliberate choice (MICROVM_CONTEXT_MAX, in MiB as VM_MEM
+          # and VM_STORE_SIZE are, checked with the settings above), refused
+          # with the size found, before anything is copied. What the source
+          # takes on disk, so a tree of many small files counts as it will in
+          # memory. 10#: the value is a decimal whatever zeros it starts with.
+          _CONTEXT_MAX=$((10#$MICROVM_CONTEXT_MAX))
+          _CONTEXT_KIB="$(du -sk -- "$CONTEXT" | cut -f1)"
+          if [ "$_CONTEXT_KIB" -gt $((_CONTEXT_MAX * 1024)) ]; then
+            echo "error: MICROVM_CONTEXT=$MICROVM_CONTEXT takes $(((_CONTEXT_KIB + 1023) / 1024)) MiB; the limit is $_CONTEXT_MAX MiB (MICROVM_CONTEXT_MAX)." >&2
+            echo "       The context is copied into memory for the launch: put large data in the project." >&2
+            exit 1
+          fi
+        fi
         # A wall-clock limit on the VM: when it is up, the power button, and
         # QEMU's quit if the guest has not gone VM_TIMEOUT_GRACE later — see
         # "Wall-clock limit" below. Seconds, or with an s/m/h suffix; 0 is none.
