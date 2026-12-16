@@ -13,7 +13,8 @@
 #   name     the variable; SHARE_<NAME> stands for a family of them
 #   type     enum (values), flag (0 or 1), int (min, max, orZero, unit),
 #            duration (seconds, or with s/m/h), list (comma-separated, each
-#            one of values), path, file, string, secret
+#            one of values), path, file, string, secret, profile (a
+#            built-in profile's name, or a file's path)
 #   default  what an unset or empty variable becomes, assigned by the checks
 #            (null: left unset, the launcher reads it as it is); docDefault
 #            is the README's text for it when that says more
@@ -37,6 +38,10 @@
 #   snapshotDir  true for a path that may be a directory of files that are
 #            policy (CA certificates): trusting the project file covers its
 #            files, and the launch uses the trusted copies
+#   inProfile  false for a setting that says where a launch runs, not how
+#            (the workspace, the agent home, a share, the record): a profile
+#            may not set it, since the launcher has used it by the time it
+#            reads the profile
 #   guest    true for a variable the guest reads, set through EXTRA_ENV; a
 #            config file refuses it under its own name
 #   check    "schema" (the default: the generated check is the whole check)
@@ -53,18 +58,18 @@ let
   unsealed = [ "open" "monitor" "alert" ];
 
   settings = [
-    { name = "WORK_DIR"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "WORK_DIR"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "Current directory";
       help = "The host directory mounted at /work.";
       doc = "Host directory to mount at `/work`"; }
-    { name = "AGENT_HOME"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "AGENT_HOME"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "`$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/by-name/<name>/home` under `MICROVM_NAME`";
       help = "The host directory for the agent's state, mounted at /home/agent.";
       doc = "Host directory for agent state (mounted at `/home/agent`)"; }
     { name = "AGENT_HOME_MODE"; type = "enum"; values = [ "persistent" "ephemeral" ]; default = "persistent"; sources = "any";
       help = "persistent keeps one agent home per project; ephemeral starts a fresh one and removes it at the end.";
       doc = "`persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence)"; }
-    { name = "SHARE_<NAME>"; type = "path"; check = "launcher"; sources = "project-path";
+    { name = "SHARE_<NAME>"; type = "path"; inProfile = false; check = "launcher"; sources = "project-path";
       docDefault = "—";
       help = "The host directory for a share the guest declares.";
       doc = "Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares)"; }
@@ -96,7 +101,7 @@ let
     { name = "VM_TIMEOUT_GRACE"; type = "duration"; default = "60"; sources = "any";
       help = "How long the guest gets to shut down once VM_TIMEOUT is up.";
       doc = "How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped"; }
-    { name = "LAUNCH_RECORD"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "LAUNCH_RECORD"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "(none)";
       help = "A file on the host for a JSON record of the launch.";
       doc = "File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record)"; }
@@ -214,6 +219,10 @@ let
       docDefault = "(none)";
       help = "Variables for the guest, comma-separated: FOO=bar, or a bare FOO for the host's.";
       doc = "Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line)."; }
+    { name = "PROFILE"; type = "profile"; check = "launcher"; sources = "any";
+      docDefault = "(none)";
+      help = "A built-in profile (develop, audit) or a profile file: settings that fill what no other layer sets.";
+      doc = "A profile: `develop` or `audit`, built in, or the path of a profile file. Its settings fill those no other layer sets; `.agent-vm.conf` may name a built-in one only — see [Profiles](#profiles)"; }
     { name = "AGENTS_ARGS"; type = "string"; check = "launcher"; sources = "any";
       docDefault = "(none)";
       help = "Extra arguments for the agent's command, re-parsed by the shell.";
@@ -253,7 +262,7 @@ let
       in ''[[ "$_sv" =~ ^[0-9]{1,${digits}}$ ]] && ${lower}${upper}''
     else throw "settings: ${s.name}: no check for type ${s.type}";
 
-  checked = s: (s.check or "schema") == "schema" && !(lib.elem s.type [ "secret" "string" "path" "file" ]) && !(s.guest or false);
+  checked = s: (s.check or "schema") == "schema" && !(lib.elem s.type [ "secret" "string" "path" "file" "profile" ]) && !(s.guest or false);
 
   # The settings this launcher reads: skip names it does not have
   # (VM_STORE_SIZE without a disk-backed store).
@@ -325,13 +334,14 @@ let
         if s.guest or false then "guest"
         else if s.type == "secret" then "secret"
         else if s.type == "list" || (s.append or false) then "append"
-        else if lib.elem s.type [ "path" "file" ] then s.type
+        else if lib.elem s.type [ "path" "file" "profile" ] then s.type
         else "plain";
     in ''
       _CFG_NAMES=(${lib.concatMapStringsSep " " (s: s.name) all})
       declare -A _CFG_SRC=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${s.sources}") all})
       declare -A _CFG_KIND=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${kind s}") all})
       _CFG_SNAPDIRS=${q (lib.concatMapStringsSep " " (s: s.name) (lib.filter (s: s.snapshotDir or false) all))}
+      _CFG_NOPROFILE=${q (lib.concatMapStringsSep " " (s: s.name) (lib.filter (s: !(s.inProfile or true)) all))}
       _CFG_RESERVED=${q (lib.concatStringsSep " " reservedGuestKeys)}'';
 
   # The guest's policy state: the launcher writes these keys into the env

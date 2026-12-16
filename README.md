@@ -560,7 +560,7 @@ It is written just before the VM boots and completed when the launch ends:
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
 | `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
 | `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost`, always `false` since the launcher stopped evaluating dev shells on the host, kept so that readers of the record go on working |
-| `config` | where the settings came from ([Configuration](#configuration)): `userFile` (its path, or `null`), `projectFile` (`{path, sha256}` of what was trusted, or `null`), and `origins`, each setting that is not a default with its origin: `environment`, or a file and its line numbers |
+| `config` | where the settings came from ([Configuration](#configuration)): `userFile` (its path, or `null`), `projectFile` (`{path, sha256}` of what was trusted, or `null`), `profile` (a built-in profile's name, a profile file's path, or `null`), and `origins`, each setting that is not a default with its origin: `environment`, or a file and its line numbers |
 | `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget`/`hostLocal` counts from the audit log; `complete`, false when the log reached its 64 MiB cap and the counts are of what it holds, and `unlogged`, the decisions the proxy counted past the cap; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
 
 A record whose `ended` is still `null` after the launcher has gone is one whose
@@ -1288,12 +1288,13 @@ Rebuild with `make claude`.
 
 ### Configuration
 
-Every setting below can come from four places; a later one wins:
+Every setting below can come from five places; a later one wins:
 
 1. its default;
-2. your user file, `~/.config/agent-vm/config` (`$XDG_CONFIG_HOME/agent-vm/config`);
-3. the project's file, `.agent-vm.conf` at the workspace root;
-4. the environment, for a one-off change.
+2. a [profile](#profiles), if one is named;
+3. your user file, `~/.config/agent-vm/config` (`$XDG_CONFIG_HOME/agent-vm/config`);
+4. the project's file, `.agent-vm.conf` at the workspace root;
+5. the environment, for a one-off change.
 
 Both files hold `KEY=value` lines with the variable names of the table below,
 and `#` comment lines (a `#` after a value is part of the value):
@@ -1350,6 +1351,42 @@ variables and files). Paths (`EGRESS_ALLOWLIST`, `AGENT_SETTINGS`,
 only `NAME=value` entries there, since a bare name forwards a host variable.
 The table's last column says which is which.
 
+#### Profiles
+
+A profile is a named set of settings for a use case. `PROFILE=<name>` picks
+one, in any of the layers above, and its lines fill only the settings that no
+layer sets: to change one thing, set that one setting. Two are built in:
+
+- **`develop`**: everyday work in a project. `EGRESS_POLICY=enforce` with the
+  built-in allowlists (package registries, forges, docs): the model API and
+  those hosts, nothing else. Plus a budget: `API_BUDGET_REQUESTS=3000` and,
+  where tokens are counted (claude, pi), `API_BUDGET_TOKENS=50000000`. The
+  workspace is written through, as without a profile. The usual adjustments
+  are a host the allowlists miss (`EGRESS_ALLOW`), a different budget, and
+  `EGRESS_POLICY=shadow` to see what `enforce` would refuse. The profile's
+  file ends with an example of a forge endpoint that may push to one
+  repository ([`EGRESS_ENDPOINTS`](#user-defined-endpoints-egress_endpoints)).
+- **`audit`**: an agent that reads a repository and reports on it, and changes
+  nothing; what microvm-audit configures. `enforce` with no allowlist
+  (`EGRESS_BUILTIN=0`): the model API only, so no registry, no forge, no push.
+  An ephemeral workspace (`WORKSPACE_MODE=ephemeral`) with `WORKSPACE_GUARD=1`,
+  an ephemeral agent home, no container storage, `VM_TIMEOUT=3h`, and a budget
+  (`API_BUDGET_REQUESTS=5000`; `API_BUDGET_TOKENS=30000000` where counted). A
+  report that must outlive the VM goes to a writable share the flavor declares.
+
+`--show-config` names the profile and the path of its file; each built-in one
+starts with its guide, as comments. The session contract lists the settings a
+profile set under `profile <name>`, and the [launch record](#launch-record)
+names it.
+
+A profile file of your own is `PROFILE=/path/to/file` (anything with a `/`),
+in the same format: a copy of a built-in one is a start. It is held to the
+user file's rules — yours, writable by no one else, not in a directory the
+guest gets — and may not set what says *where* a launch runs (`WORK_DIR`,
+`AGENT_HOME`, `LAUNCH_RECORD`, shares), hold an API key, or name another
+profile. `.agent-vm.conf` may only name a built-in profile; settings of the
+project's own go in `.agent-vm.conf` itself.
+
 A wrapper script that exports settings and runs `nix run …` shrinks to the
 user file and one pinned `nix run`.
 
@@ -1403,6 +1440,7 @@ protection there, is refused.
 | `EGRESS_KEEP_PCAP` | Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) | yes |
 | `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` | yes |
 | `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) | literal values only |
+| `PROFILE` | A profile: `develop` or `audit`, built in, or the path of a profile file. Its settings fill those no other layer sets; `.agent-vm.conf` may name a built-in one only — see [Profiles](#profiles) | (none) | yes |
 | `AGENTS_ARGS` | Extra arguments appended to the agent launch command. Use for one-shot prompts (e.g. `'-p "summarize this repo"'`) or to enable dangerous flags (e.g. `--dangerously-skip-permissions`). Re-parsed via `eval`, so quoting works. | (none) | yes |
 <!-- END settings-table -->
 

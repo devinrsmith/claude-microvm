@@ -44,6 +44,7 @@
         _CFG_PROJECT=""     # the project file, when there is one
         _CFG_PROJECT_SHA="" # the sha256 of what was trusted
         _CFG_TRUSTED=1      # 0: --show-config of a project file not trusted
+        _CFG_PROFILE=""     # the profile: a built-in's name, or a file's path
         _cfg_tilde () { case "$1" in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
         # An error: control characters shown as ?, since some of the text is
         # the project's, which the agent wrote. A launch refused here removes
@@ -158,7 +159,22 @@
         # project layer's values are held to their sources rule here, and its
         # paths resolved inside the project, so what is shown for trust is
         # what will be used.
-        _cfg_parse () { # file label layer(user|project) dir(relative paths)
+        # A path in a file: a leading ~/ is the home, a relative path is the
+        # file's directory's.
+        _cfg_path () { # value dir
+          case "$1" in
+            "~") printf '%s' "$HOME" ;;
+            "~/"*) printf '%s' "$HOME/${1#"~/"}" ;;
+            ""|/*) printf '%s' "$1" ;;
+            *) printf '%s' "$2/$1" ;;
+          esac
+        }
+        _cfg_profile_name () { # error prefix, name
+          case " @av:profileNames@ " in *" $2 "*) ;; *)
+            _cfg_err "$1$2 is not a built-in profile (@av:profileNames@); a profile file's path has a /, as in ./$2" ;;
+          esac
+        }
+        _cfg_parse () { # file label layer(user|project|profile) dir(relative paths)
           local f="$1" lab="$2" layer="$3" dir="$4" n=0 line k v e p
           local -a ents
           _CFG_LV=(); _CFG_LO=()
@@ -182,14 +198,26 @@
             fi
             case "${_CFG_KIND[$k]}" in
               guest) _cfg_err "$lab:$n: $k is read in the guest: set it with EXTRA_ENV=$k=…" ;;
-              path|file)
-                case "$v" in
-                  "~") v="$HOME" ;;
-                  "~/"*) v="$HOME/${v#"~/"}" ;;
-                  ""|/*) ;;
-                  *) v="$dir/$v" ;;
-                esac ;;
+              profile)
+                # A name is a built-in profile; a path has a /.
+                if [ -n "$v" ] && [[ "$v" != */* ]]; then
+                  _cfg_profile_name "$lab:$n: " "$v"
+                elif [ "$layer" = project ]; then
+                  _cfg_err "$lab:$n: PROFILE in the project file names a built-in profile (@av:profileNames@): put a profile's settings in .agent-vm.conf itself"
+                else
+                  v="$(_cfg_path "$v" "$dir")"
+                fi ;;
+              path|file) v="$(_cfg_path "$v" "$dir")" ;;
             esac
+            if [ "$layer" = profile ]; then
+              if [ "$k" = PROFILE ]; then _cfg_err "$lab:$n: a profile may not name another"; fi
+              if [ "${_CFG_KIND[$k]}" = secret ]; then
+                _cfg_err "$lab:$n: $k holds a secret: set it in $(_cfg_tilde "$_CFG_USER") or the environment, not in a profile"
+              fi
+              case " $_CFG_NOPROFILE " in *" $k "*)
+                _cfg_err "$lab:$n: $k says where this launch runs, not how: a profile may not set it" ;;
+              esac
+            fi
             if [ "$layer" = project ]; then
               case "${_CFG_SRC[$k]}" in
                 not-project)
@@ -233,6 +261,23 @@
             _CFG_ORIGIN[$k]="${_CFG_LO[$k]}"
           done
         }
+        # The profile's layer under what is there: it fills only what no other
+        # layer set.
+        _cfg_fill () {
+          local k
+          for k in "${!_CFG_LV[@]}"; do
+            [ -n "${_CFG_ORIGIN[$k]:-}" ] && continue
+            export "$k=${_CFG_LV[$k]}"
+            _CFG_ORIGIN[$k]="${_CFG_LO[$k]}"
+          done
+        }
+        # A file of yours that sets the policy (the user file, a profile file):
+        # it and its directory yours and writable by no one else.
+        _cfg_private () { # canonical path, label
+          if [ "$(find "$1" "$(dirname -- "$1")" -maxdepth 0 -user "$(id -u)" ! -perm /022 | wc -l)" != 2 ]; then
+            _cfg_err "$2 and its directory must be yours and writable by no one else"
+          fi
+        }
         # A copy of a file the project names: a regular file, at most 1 MiB.
         _cfg_copy () { # from to label
           if [ ! -f "$1" ]; then _cfg_err "$3: $(_cfg_tilde "$1") is not a regular file"; fi
@@ -248,6 +293,7 @@
               @user=*) _CFG_USER_USED="${_l#@user=}" ;;
               @project=*) _CFG_PROJECT="${_l#@project=}" ;;
               @sha=*) _CFG_PROJECT_SHA="${_l#@sha=}" ;;
+              @profile=*) _CFG_PROFILE="${_l#@profile=}" ;;
               *) _CFG_ORIGIN[${_l%%=*}]="${_l#*=}" ;;
             esac
           done <<< "$_MICROVM_CONFIG"
@@ -264,9 +310,7 @@
           if [ -e "$_CFG_USER" ] || [ -L "$_CFG_USER" ]; then
             _f="$(realpath -e -- "$_CFG_USER" 2>/dev/null)" || _cfg_err "$(_cfg_tilde "$_CFG_USER") is a link to nothing"
             [ -f "$_f" ] || _cfg_err "$(_cfg_tilde "$_CFG_USER") is not a regular file"
-            if [ "$(find "$_f" "$(dirname -- "$_f")" -maxdepth 0 -user "$(id -u)" ! -perm /022 | wc -l)" != 2 ]; then
-              _cfg_err "$(_cfg_tilde "$_CFG_USER") and its directory must be yours and writable by no one else"
-            fi
+            _cfg_private "$_f" "$(_cfg_tilde "$_CFG_USER")"
             _cfg_parse "$_f" "$(_cfg_tilde "$_CFG_USER")" user "$(dirname -- "$_f")"
             for _k in "${!_CFG_LV[@]}"; do
               if [ "${_CFG_KIND[$_k]}" = secret ] && [ -n "$(find "$_f" -maxdepth 0 -perm /077)" ]; then
@@ -410,6 +454,31 @@
             echo "there is no .agent-vm.conf in ${_CFG_ROOT:-the workspace} to trust" >&2
           fi
 
+          # The profile, named in any layer: its lines fill only what none of
+          # them set. A built-in one comes with the launcher; a file of your
+          # own is held to the user file's rules.
+          if [ -n "${PROFILE:-}" ]; then
+            if [[ "$PROFILE" != */* ]]; then
+              _cfg_profile_name "PROFILE=" "$PROFILE"
+              _CFG_PROFILE="$PROFILE"
+              _pf_file="@av:profilesDir@/$PROFILE.conf"
+              _pf_label="profile $PROFILE"
+            else
+              _pf_file="$(realpath -e -- "$PROFILE" 2>/dev/null)" || _cfg_err "PROFILE=$PROFILE: there is no such file"
+              [ -f "$_pf_file" ] || _cfg_err "PROFILE=$PROFILE is not a regular file"
+              _cfg_private "$_pf_file" "$(_cfg_tilde "$_pf_file")"
+              for _g in "${_guest_dirs[@]}"; do
+                case "$_pf_file" in "$_g"|"${_g%/}"/*)
+                  _cfg_err "$(_cfg_tilde "$_pf_file") lies in $(_cfg_tilde "$_g"), which this launch shares into the guest" ;;
+                esac
+              done
+              _CFG_PROFILE="$_pf_file"
+              _pf_label="profile $(_cfg_tilde "$_pf_file")"
+            fi
+            _cfg_parse "$_pf_file" "$_pf_label" profile "$(dirname -- "$_pf_file")"
+            _cfg_fill
+          fi
+
           # EXTRA_ENV is written after the guest's policy state in the env
           # file, so an entry naming one of its keys would override, unseen,
           # what the launcher set.
@@ -427,7 +496,7 @@
             done
           fi
 
-          _MICROVM_CONFIG="@user=$_CFG_USER_USED"$'\n'"@project=$_CFG_PROJECT"$'\n'"@sha=$_CFG_PROJECT_SHA"
+          _MICROVM_CONFIG="@user=$_CFG_USER_USED"$'\n'"@project=$_CFG_PROJECT"$'\n'"@sha=$_CFG_PROJECT_SHA"$'\n'"@profile=$_CFG_PROFILE"
           for _k in "${!_CFG_ORIGIN[@]}"; do _MICROVM_CONFIG+=$'\n'"$_k=${_CFG_ORIGIN[$_k]}"; done
           export _MICROVM_CONFIG
         fi
@@ -437,7 +506,10 @@
         # stays), so values are checked and defaults filled in.
         _cfg_show () {
           local k v o p
-          echo "@av:agentName@ configuration — later wins: default < user file < project file < environment"
+          echo "@av:agentName@ configuration — later wins: default < profile < user file < project file < environment"
+          if [ -z "$_CFG_PROFILE" ]; then echo "  profile       (none)"
+          elif [[ "$_CFG_PROFILE" != */* ]]; then echo "  profile       $_CFG_PROFILE (built in: @av:profilesDir@/$_CFG_PROFILE.conf)"
+          else echo "  profile       $(_cfg_tilde "$_CFG_PROFILE")"; fi
           if [ -n "$_CFG_USER_USED" ]; then echo "  user file     $(_cfg_tilde "$_CFG_USER")"
           else echo "  user file     $(_cfg_tilde "$_CFG_USER") (none)"; fi
           if [ -z "$_CFG_PROJECT" ]; then echo "  project file  (none)"

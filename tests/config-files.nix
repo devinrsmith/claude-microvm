@@ -178,6 +178,55 @@ pkgs.runCommand "config-files" { nativeBuildInputs = [ pkgs.diffutils ]; } ''
   refused "VM_MEMORY is not a setting" run "$R"
   [ -e "$TMPDIR/t/rec/r.json" ] && ok "a broken user file: its record is not known yet" || bad "a record named by a broken user file was removed"
 
+  # Profiles: under every other layer, named in any of them.
+  PD=${runner.profiles}
+  line () { grep -n "^$1=" "$PD/$2.conf" | cut -d: -f1; }
+  fresh
+  show PROFILE=develop
+  grep -q "^  profile       develop (built in: $PD/develop.conf)" "$TMPDIR/out" && ok "the profile is named" || bad "no profile line: $(cat "$TMPDIR/out")"
+  has_row EGRESS_POLICY "profile develop:$(line EGRESS_POLICY develop) yes enforce"
+  has_row PROFILE "environment yes develop"
+  user "PROFILE=develop" "EGRESS_POLICY=shadow"
+  show
+  has_row EGRESS_POLICY "~/.config/agent-vm/config:2 yes shadow"
+  has_row API_BUDGET_REQUESTS "profile develop:$(line API_BUDGET_REQUESTS develop) yes 3000"
+  # The project file names a built-in one; its settings fill under the
+  # project's own, and the environment's choice wins over both.
+  proj "PROFILE=audit" "VM_TIMEOUT=1h"
+  run "$R" --trust --show-config || bad "--trust: $(cat "$TMPDIR/err")"
+  has_row WORKSPACE_MODE "profile audit:$(line WORKSPACE_MODE audit) yes ephemeral"
+  has_row VM_TIMEOUT ".agent-vm.conf:2 yes 1h"
+  show PROFILE=develop
+  has_row WORKSPACE_MODE "default yes passthrough"
+  proj "PROFILE=./mine.conf"
+  refused "PROFILE in the project file names a built-in profile (audit develop)" show
+  # A profile file of your own: the user file's rules, and no more.
+  fresh
+  printf '%s\n' "# mine" "VM_MEM=4096" "EXTRA_ENV=A=1" > "$H/.config/agent-vm/mine.conf"
+  user "PROFILE=~/.config/agent-vm/mine.conf"
+  show
+  has_row VM_MEM "profile ~/.config/agent-vm/mine.conf:2 yes 4096"
+  grep -q "^  profile       ~/.config/agent-vm/mine.conf$" "$TMPDIR/out" && ok "a profile file is named" || bad "no profile line: $(cat "$TMPDIR/out")"
+  chmod 666 "$H/.config/agent-vm/mine.conf"
+  refused "mine.conf and its directory must be yours and writable by no one else" show
+  chmod 644 "$H/.config/agent-vm/mine.conf"
+  for l in "WORK_DIR=/tmp" "AGENT_HOME=/tmp" "LAUNCH_RECORD=/tmp/r.json"; do
+    echo "$l" >> "$H/.config/agent-vm/mine.conf"
+    refused "''${l%%=*} says where this launch runs, not how: a profile may not set it" show
+    sed -i '$d' "$H/.config/agent-vm/mine.conf"
+  done
+  echo "ANTHROPIC_API_KEY=sk-x" >> "$H/.config/agent-vm/mine.conf"
+  refused "ANTHROPIC_API_KEY holds a secret: set it in ~/.config/agent-vm/config or the environment, not in a profile" show
+  sed -i '$d' "$H/.config/agent-vm/mine.conf"
+  echo "PROFILE=develop" >> "$H/.config/agent-vm/mine.conf"
+  refused "a profile may not name another" show
+  fresh
+  refused "nope is not a built-in profile (audit develop)" show PROFILE=nope
+  user "PROFILE=nope"
+  refused "config:1: nope is not a built-in profile" show
+  fresh; echo "VM_MEM=4096" > "$P/p.conf"
+  refused "lies in" show PROFILE="$P/p.conf"
+
   # The launcher's own arguments.
   fresh
   refused "unknown argument '-p'" run "$R" -p hi

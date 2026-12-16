@@ -300,6 +300,14 @@
           sharesList = lib.imap0 (i: s: s // { idx = i; var = "SHARE_" + lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] s.name); })
             (lib.mapAttrsToList (name: s: s // { inherit name; }) shares);
           settingsLib = import ./lib/settings.nix { inherit lib defaultMem defaultVcpu defaultCriSize defaultStoreSize; };
+          # The built-in profiles, as this flavor has them (lib/profiles.nix):
+          # files in the config files' format, read by PROFILE=<name>.
+          profilesLib = import ./lib/profiles.nix { inherit lib; metered = egressMetered != [ ]; };
+          profiles = pkgs.runCommand "${agentName}-vm-profiles" { } (''
+            mkdir $out
+          '' + lib.concatStrings (lib.mapAttrsToList (n: t: ''
+            cp ${pkgs.writeText "${n}.conf" t} $out/${n}.conf
+          '') profilesLib.files));
           shareArray = f: "(${lib.concatMapStringsSep " " (s: lib.escapeShellArg (f s)) sharesList})";
           egressGuestEnv = lib.concatMapStringsSep "\n" (ep: ''
             echo "${ep.baseUrlVar}=http://${egressGuestAddr}${ep.prefix}" >> "$INSTANCE_ENV"
@@ -374,6 +382,8 @@
             settingsChecks = settingsLib.checks {
               skip = lib.optional (!storeDiskBacked) "VM_STORE_SIZE";
             };
+            profilesDir = "${profiles}";
+            profileNames = lib.concatStringsSep " " profilesLib.names;
             # The config files' view of the same settings (05-config.sh).
             configTables = settingsLib.config {
               skip = lib.optional (!storeDiskBacked) "VM_STORE_SIZE";
@@ -436,12 +446,12 @@
           name = "microvm-run";
           paths = [ launcher ] ++ microvmTools pkgs;
           meta.mainProgram = "microvm-run";
-          # The script itself, for tests that read its text at eval time,
-          # and its parts as files, for tests that source one: parts/, the
-          # generated settings checks, and settings-seed for a flavor that
-          # seeds a settings file.
+          # The script itself, for tests that read its text at eval time;
+          # the built-in profiles' files; and its parts as files, for tests
+          # that source one: parts/, the generated settings checks, and
+          # settings-seed for a flavor that seeds a settings file.
           passthru = {
-            inherit launcher;
+            inherit launcher profiles;
             parts = lib.mapAttrs (n: t: pkgs.writeText "microvm-run-${n}.sh" (t + "\n"))
               (parts // { settings-checks = launcherValues.settingsChecks; }
                 // lib.optionalAttrs (settingsFile != null) { settings-seed = launcherValues.settingsSeed; });
@@ -647,6 +657,30 @@
           ${lib.concatMapStrings (flavor: ''
             echo "launcher-shellcheck: ${flavor}"
             shellcheck -S warning -e SC2088,SC2154,SC2194,SC2261 ${self.packages.${system}.${flavor}.launcher}/bin/microvm-run
+          '') (lib.attrNames vmFlavors)}
+          touch $out
+        '';
+        # Every built-in profile on every flavor: it parses, its values pass
+        # the settings checks (a token budget only where tokens are counted),
+        # and every NAME=value line of it is in effect: --show-config has a
+        # row for that setting with that value, from that line of it.
+        profiles = pkgs.runCommand "profiles" { } ''
+          mkdir "$TMPDIR/home"
+          ${lib.concatMapStrings (flavor: let r = self.packages.${system}.${flavor}; in ''
+            for p in ${r.profiles}/*.conf; do
+              n="$(basename "$p" .conf)"
+              mkdir "$TMPDIR/${flavor}-$n"
+              if ! (cd "$TMPDIR/${flavor}-$n" && env -i PATH="$PATH" HOME="$TMPDIR/home" PROFILE="$n" ${r}/bin/microvm-run --show-config > out 2> err); then
+                echo "FAIL: ${flavor}, profile $n: $(cat "$TMPDIR/${flavor}-$n/err")" >&2; exit 1
+              fi
+              grep -q " profile $n:" "$TMPDIR/${flavor}-$n/out" || { echo "FAIL: ${flavor}, profile $n: no setting from it" >&2; exit 1; }
+              grep -n '^[A-Z]' "$p" | while IFS=: read -r ln line; do
+                k="''${line%%=*}" v="''${line#*=}"
+                awk -v k="$k" -v o="profile $n:$ln" -v v="$v" '$1 == k && $2 " " $3 == o && $NF == v { f = 1 } END { exit !f }' "$TMPDIR/${flavor}-$n/out" \
+                  || { echo "FAIL: ${flavor}, profile $n: $k=$v (line $ln) is not in effect: $(grep "^  $k " "$TMPDIR/${flavor}-$n/out")" >&2; exit 1; }
+              done || exit 1
+              echo "ok: ${flavor}, profile $n"
+            done
           '') (lib.attrNames vmFlavors)}
           touch $out
         '';

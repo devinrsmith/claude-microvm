@@ -249,7 +249,7 @@
             --arg builtinTunnel "${EGRESS_BUILTIN_TUNNEL:-}" \
             --argjson userEndpoints "$(@av:jq@/bin/jq -c 'map({name, prefix: ("/" + .name), upstream, allowedPaths: .rules, usage: null, tunnel, builtin: false, credential, git})' <<< "$_EGRESS_USER_EPS")" \
             --argjson keys "$(_words "$_CONTRACT_KEYS")" --argjson extraEnv "$(_words "$_CONTRACT_EXTRA")" \
-            --arg userFile "$_CFG_USER_USED" --arg projectFile "$_CFG_PROJECT" --arg projectSha "$_CFG_PROJECT_SHA" \
+            --arg userFile "$_CFG_USER_USED" --arg projectFile "$_CFG_PROJECT" --arg projectSha "$_CFG_PROJECT_SHA" --arg profile "$_CFG_PROFILE" \
             --argjson origins "$(_cfg_origins_json)" \
             '{version: 1, id: $id, flavor: $flavor, booted: $booted,
               workspace: {dir: $work, mode: $workspaceMode, guard: ($guard == "1")},
@@ -267,6 +267,7 @@
               env: {apiKeys: $keys, extraEnv: $extraEnv, devShellFromHost: false},
               config: {userFile: (if $userFile == "" then null else $userFile end),
                        projectFile: (if $projectFile == "" then null else {path: $projectFile, sha256: $projectSha} end),
+                       profile: (if $profile == "" then null else $profile end),
                        origins: $origins},
               ended: null}')"
           # Evidence the launch cannot give is a launch that should not run.
