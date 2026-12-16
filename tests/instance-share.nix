@@ -522,17 +522,21 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   # How much of the runtime tmpfs one launch may take is a choice, not an accident.
   mkdir -p $TMPDIR/ctx-big; head -c 2097152 /dev/zero > $TMPDIR/ctx-big/data
   launch ctxbig MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=1
-  if [ "$(cat $TMPDIR/ctxbig/rc)" != 0 ] && grep -qF 'takes 2 MiB; the limit is 1 MiB (MICROVM_CONTEXT_MAX)' $TMPDIR/ctxbig/out \
+  # The size reported is du's, which depends on the filesystem: work out the
+  # figure the way the launcher does, rather than assume 2 MiB.
+  _mib=$(( ($(du -sk -- $TMPDIR/ctx-big | cut -f1) + 1023) / 1024 ))
+  if [ "$(cat $TMPDIR/ctxbig/rc)" != 0 ] && grep -qF "takes $_mib MiB; the limit is 1 MiB (MICROVM_CONTEXT_MAX)" $TMPDIR/ctxbig/out \
      && [ -z "$(find $TMPDIR/ctxbig -name '*.args')" ] && gone; then
     ok "a context over MICROVM_CONTEXT_MAX is refused with the size found, before any daemon"
   else bad "an oversize context was not refused"; cat $TMPDIR/ctxbig/out >&2; fi
-  launch ctxbig2 MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=3
+  launch ctxbig2 MICROVM_CONTEXT=$TMPDIR/ctx-big MICROVM_CONTEXT_MAX=4
   [ "$(cat $TMPDIR/ctxbig2/rc)" = 0 ] && [ "$(stat -c %s $TMPDIR/ctxbig2/boot/context/data)" = 2097152 ] \
     && ok "...and one under it is taken" || { bad "a context under the limit was refused"; cat $TMPDIR/ctxbig2/out >&2; }
   # The default is 32 MiB.
   mkdir -p $TMPDIR/ctx-huge; head -c 35651584 /dev/zero > $TMPDIR/ctx-huge/data
   launch ctxhuge MICROVM_CONTEXT=$TMPDIR/ctx-huge
-  grep -qF 'takes 34 MiB; the limit is 32 MiB (MICROVM_CONTEXT_MAX)' $TMPDIR/ctxhuge/out && [ "$(cat $TMPDIR/ctxhuge/rc)" != 0 ] \
+  _mib=$(( ($(du -sk -- $TMPDIR/ctx-huge | cut -f1) + 1023) / 1024 ))
+  grep -qF "takes $_mib MiB; the limit is 32 MiB (MICROVM_CONTEXT_MAX)" $TMPDIR/ctxhuge/out && [ "$(cat $TMPDIR/ctxhuge/rc)" != 0 ] \
     && ok "...by default 32 MiB" || { bad "no default limit of 32 MiB"; cat $TMPDIR/ctxhuge/out >&2; }
   rm -rf $TMPDIR/ctx-huge
 
