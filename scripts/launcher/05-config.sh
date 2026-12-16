@@ -39,6 +39,8 @@
         @av:configTables@
         _CFG_USER="${XDG_CONFIG_HOME:-$HOME/.config}/agent-vm/config"
         _CFG_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-vm/trusted"
+        _CFG_LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/agent-vm/config.lock"
+        _CFG_LOCK_WAIT="${_CFG_LOCK_WAIT:-10}" # seconds; the tests shorten it
         declare -A _CFG_ORIGIN=() _CFG_LV=() _CFG_LO=()
         _CFG_USER_USED=""   # the user file, when there is one
         _CFG_PROJECT=""     # the project file, when there is one
@@ -312,6 +314,28 @@
           if [ "$(stat -c %s -- "$1")" -gt 1048576 ]; then _cfg_err "$3: $(_cfg_tilde "$1") is over 1 MiB"; fi
           cat -- "$1" > "$2"
         }
+        # A command run under the config lock: shared (-s) to read the trust
+        # state, exclusive (-x) to write it or to save to a config file
+        # (parts/configure.sh). It serialises the launcher's own writers,
+        # nothing else: flock is advisory, so an editor or the agent writing
+        # a file never waits for it, and the change shows at the next
+        # launch, as before. Held for the command only, never across a
+        # question, and closed once it returns: the lock is free again
+        # before anything starts.
+        # 0 or the command's status; 1 if the lock is not had in time.
+        _cfg_locked () { # -s|-x, command…
+          local _m="$1" _lfd _rc; shift
+          ( umask 077; mkdir -p -- "$(dirname -- "$_CFG_LOCK")" ) || return 1
+          exec {_lfd}>>"$_CFG_LOCK" || return 1
+          if ! @av:util-linux@/bin/flock "$_m" -w "$_CFG_LOCK_WAIT" "$_lfd"; then
+            exec {_lfd}>&-
+            echo "error: another launch has held $(_cfg_tilde "$_CFG_LOCK") for ${_CFG_LOCK_WAIT}s (a trust or a save); try again" >&2
+            return 1
+          fi
+          "$@"; _rc=$?
+          exec {_lfd}>&-
+          return "$_rc"
+        }
 
         if [ -n "${_MICROVM_SCOPE:-}" ] && [ -n "${_MICROVM_CONFIG+set}" ]; then
           # The second run, in the scope: everything was read before it.
@@ -424,12 +448,54 @@
             } > "$_snap/bundle"
             _CFG_PROJECT_SHA="$(sha256sum < "$_snap/bundle" | cut -d' ' -f1)"
             _entry="$_CFG_STATE/$(printf '%s' "$_CFG_ROOT" | sha256sum | cut -d' ' -f1)"
-            if [ ! -f "$_entry/sha256" ] || [ "$(cat "$_entry/sha256")" != "$_CFG_PROJECT_SHA" ]; then
+            # The copies of the files it names, one directory per trusted
+            # version, never changed once written: a launch uses the one for
+            # the digest it checked, which another launch's trust (of a newer
+            # version, or of this one again) leaves as it is.
+            _files="$_entry/files.$_CFG_PROJECT_SHA"
+            # Under the shared lock, so the digest and the bundle are one
+            # version's: _tstate is trusted (its copies are there, and marked
+            # as in use, so a cleanup leaves them), copies (trusted, but the
+            # copies are not there: kept the old way, in one files/), or
+            # untrusted, the last trusted bundle, if any, in $_snap/last.
+            _cfg_trust_read () {
+              _tstate=untrusted
+              if [ -f "$_entry/sha256" ] && [ "$(cat -- "$_entry/sha256")" = "$_CFG_PROJECT_SHA" ]; then
+                if [ -d "$_files" ]; then touch -- "$_files" && _tstate=trusted; else _tstate=copies; fi
+              elif [ -f "$_entry/bundle" ]; then
+                cp -- "$_entry/bundle" "$_snap/last"
+              fi
+            }
+            # Under the exclusive lock. The digest goes first and comes back
+            # last: a trust cut short leaves the file untrusted, not its old
+            # digest over a new bundle. Another launch's trust in between
+            # (the question is asked without the lock) is replaced by this
+            # one; each was accepted, and each launch uses its own copies.
+            # The copies of other versions go once no launch has used them
+            # for an hour: a launch reads them while it starts, before its
+            # pause, and marks them as in use first.
+            _cfg_trust_write () {
+              ( umask 077
+                mkdir -p -- "$_entry" \
+                && rm -f -- "$_entry/sha256" \
+                && { [ -d "$_files" ] || { rm -rf -- "$_files.tmp" && cp -r -- "$_snap/files" "$_files.tmp" && mv -T -- "$_files.tmp" "$_files"; }; } \
+                && touch -- "$_files" \
+                && cp -- "$_snap/bundle" "$_entry/bundle.new" && mv -f -- "$_entry/bundle.new" "$_entry/bundle" \
+                && printf '%s\n' "$_CFG_ROOT" > "$_entry/path" \
+                && printf '%s\n' "$_CFG_PROJECT_SHA" > "$_entry/sha256.new" && mv -f -- "$_entry/sha256.new" "$_entry/sha256" \
+                && find "$_entry" -mindepth 1 -maxdepth 1 \( -name files -o -name 'files.*' ! -name "files.$_CFG_PROJECT_SHA" -mmin +60 \) -exec rm -rf -- {} + )
+            }
+            _cfg_locked -s _cfg_trust_read || _cfg_err "$(_cfg_tilde "$_CFG_STATE"): cannot read the trust state"
+            if [ "$_tstate" = copies ]; then
+              # Trusted as it is: the copies are made again, from this
+              # snapshot, which the digest says is the same.
+              _cfg_locked -x _cfg_trust_write || _cfg_err "$(_cfg_tilde "$_entry"): cannot write the trust state"
+            elif [ "$_tstate" = untrusted ]; then
               # Shown with cat -v: the agent wrote it, and a control
               # sequence must not hide a line from the one who decides.
-              if [ -f "$_entry/bundle" ]; then
+              if [ -f "$_snap/last" ]; then
                 echo "$(_cfg_tilde "$_pf") changed since you last trusted it:" >&2
-                @av:diffutils@/bin/diff -u --label "last trusted" --label "now" "$_entry/bundle" "$_snap/bundle" | cat -v >&2 || true
+                @av:diffutils@/bin/diff -u --label "last trusted" --label "now" "$_snap/last" "$_snap/bundle" | cat -v >&2 || true
               else
                 echo "$(_cfg_tilde "$_pf") is new: no launch has used it yet. It reads:" >&2
                 cat -v "$_snap/bundle" >&2
@@ -448,21 +514,7 @@
                 _cfg_err "$(_cfg_tilde "$_pf") is not trusted (new, or changed since it was); not starting. Review it, then run again with --trust"
               fi
               if [ "$_trust" = 1 ]; then
-                # The digest goes first and comes back last: a trust cut
-                # short leaves the file untrusted, not its old digest over
-                # new copies.
-                ( umask 077
-                  mkdir -p "$_entry"
-                  rm -f "$_entry/sha256"
-                  rm -rf "$_entry/files.new"
-                  cp -r "$_snap/files" "$_entry/files.new"
-                  cp "$_snap/bundle" "$_entry/bundle.new"
-                  printf '%s\n' "$_CFG_ROOT" > "$_entry/path"
-                  rm -rf "$_entry/files"
-                  mv "$_entry/files.new" "$_entry/files"
-                  mv "$_entry/bundle.new" "$_entry/bundle"
-                  printf '%s\n' "$_CFG_PROJECT_SHA" > "$_entry/sha256.new"
-                  mv "$_entry/sha256.new" "$_entry/sha256" )
+                _cfg_locked -x _cfg_trust_write || _cfg_err "$(_cfg_tilde "$_entry"): cannot write the trust state"
                 echo "trusted $(_cfg_tilde "$_pf") (kept in $(_cfg_tilde "$_entry"))" >&2
               fi
             elif [ "$_ARG_TRUST" = 1 ]; then
@@ -472,7 +524,7 @@
             # trust state, which the guest cannot reach.
             if [ "$_CFG_TRUSTED" = 1 ]; then
               for _k in "${!_CFG_LV[@]}"; do
-                if [ -e "$_snap/files/$_k" ]; then _CFG_LV[$_k]="$_entry/files/$_k"; fi
+                if [ -e "$_snap/files/$_k" ]; then _CFG_LV[$_k]="$_files/$_k"; fi
               done
             fi
             _cfg_apply

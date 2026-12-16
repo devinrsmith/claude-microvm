@@ -3,8 +3,8 @@
 # script of answers. Covers the edits to a config file (a line replaced in
 # place, comments kept, an empty value removing it, a new file owner-only),
 # the menu's ways out (a file, this launch only, nothing, a value refused),
-# and the fresh start, which restores the environment the launcher began
-# with.
+# the config lock around a save, and the fresh start, which restores the
+# environment the launcher began with.
 { pkgs, runner }:
 
 pkgs.runCommand "configure" { } ''
@@ -20,6 +20,10 @@ pkgs.runCommand "configure" { } ''
   _CFG_USER="$HOME/.config/agent-vm/config"
   _CFG_ROOT="$TMPDIR/proj"; mkdir -p "$_CFG_ROOT"
   source ${runner.parts.configure}
+  # The config lock, as the launcher has it.
+  _CFG_LOCK="$TMPDIR/state/agent-vm/config.lock"; _CFG_LOCK_WAIT=1
+  eval "$(sed -n '/^ *_cfg_locked () {/,/^        }$/p' ${runner}/bin/microvm-run)"
+  declare -F _cfg_locked > /dev/null && ok "the lock helper, from the launcher" || bad "no _cfg_locked in the launcher"
 
   # gum, scripted: each call takes the next answer (counted in a file, as
   # each runs in a subshell); for choose, the first option that starts
@@ -97,6 +101,19 @@ pkgs.runCommand "configure" { } ''
   grep -q "saved before it: VM_MEM" "$TMPDIR/err" && grep -q '^VM_MEM=2048$' "$_CFG_USER" && ! grep -q VM_VCPU "$_CFG_USER" \
     && ok "...which says what was saved" || bad "partial save: $(cat "$TMPDIR/err"); $(cat "$_CFG_USER")"
   eval "$(declare -f _cfg_save_real | sed '1s/_cfg_save_real/_cfg_save/')"
+  # The config lock: a save waits for another launch's trust or save, and
+  # gives up, saving nothing, when it is not had in time.
+  mkdir -p "$(dirname "$_CFG_LOCK")"; exec {_held}>>"$_CFG_LOCK"; ${pkgs.util-linux}/bin/flock -x "$_held"
+  cp "$_CFG_USER" "$TMPDIR/before"
+  answers VM_MEM 1024 done "save to ~/.config"
+  if _configure 2> "$TMPDIR/err"; then bad "a save with the lock held elsewhere, yet a start over"; else ok "the lock held elsewhere: back to the pause"; fi
+  grep -q "another launch has held .*config.lock for 1s" "$TMPDIR/err" && cmp -s "$_CFG_USER" "$TMPDIR/before" \
+    && ok "...said so, and nothing saved" || bad "with the lock held: $(cat "$TMPDIR/err"); $(cat "$_CFG_USER")"
+  ( exec {_held}>&-; _CFG_LOCK_WAIT=10; _cfg_locked -x _cfg_save "$_CFG_USER" VM_VCPU 6 ) & _waiting=$!
+  sleep 1
+  ! grep -q '^VM_VCPU=6$' "$_CFG_USER" && ok "a save waits while the lock is held" || bad "saved with the lock held elsewhere"
+  exec {_held}>&-
+  wait "$_waiting" && grep -q '^VM_VCPU=6$' "$_CFG_USER" && ok "...and saves once it is free" || bad "after the lock was freed: $(cat "$_CFG_USER")"
   # Nothing changed, or cancelled: back to the pause.
   answers done
   if _configure 2>/dev/null; then bad "nothing changed, yet a start over"; else ok "nothing changed: back to the pause"; fi

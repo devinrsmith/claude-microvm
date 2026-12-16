@@ -62,10 +62,27 @@
           fi
           mv -f -- "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
         }
+        # _configure's changes saved to a file, from its order, ch, saved and
+        # env_wins. A save that fails stops there. What was saved before it
+        # is in the file, so the launch still starts over, to show it.
+        # 0 all saved; 2 some; 1 none.
+        _cfg_save_each () { # file
+          local k
+          for k in "${order[@]}"; do
+            if ! _cfg_save "$1" "$k" "${ch[$k]}"; then
+              echo "error: cannot save $k to $(_cfg_tilde "$1"); it is as it was" >&2
+              if [ "${#saved[@]}" -eq 0 ]; then return 1; fi
+              echo "saved before it: ${saved[*]}" >&2
+              return 2
+            fi
+            saved+=("$k")
+            if [ "${_CFG_ORIGIN[$k]:-}" = environment ]; then env_wins+=("$k"); fi
+          done
+        }
         # The menu. 0: changes made (in a file, or in _UI_ENV for this launch
         # only), start over; 1: nothing to change, back to the pause.
         _configure () {
-          local pick k v dest
+          local pick k v dest _rc
           local -A ch=()
           local -a order=() items dests env_wins=() saved=()
           _UI_ENV=()
@@ -99,18 +116,12 @@
             "save to "*) dest="$_CFG_ROOT/.agent-vm.conf" ;;
             *) return 1 ;;
           esac
-          # A save that fails stops there. What was saved before it is in
-          # the file, so the launch still starts over, to show it.
-          for k in "${order[@]}"; do
-            if ! _cfg_save "$dest" "$k" "${ch[$k]}"; then
-              echo "error: cannot save $k to $(_cfg_tilde "$dest"); it is as it was" >&2
-              if [ "${#saved[@]}" -eq 0 ]; then return 1; fi
-              echo "saved before it: ${saved[*]}" >&2
-              return 0
-            fi
-            saved+=("$k")
-            if [ "${_CFG_ORIGIN[$k]:-}" = environment ]; then env_wins+=("$k"); fi
-          done
+          # One save at a time, of every changed setting together: under the
+          # config lock, so two launches saving to one file at once do not
+          # drop each other's lines. Back to the pause if the lock is not had.
+          _rc=0
+          _cfg_locked -x _cfg_save_each "$dest" || _rc=$?
+          case "$_rc" in 0) ;; 2) return 0 ;; *) return 1 ;; esac
           echo "saved to $(_cfg_tilde "$dest"): ${order[*]}" >&2
           if [ "${#env_wins[@]}" -gt 0 ]; then
             echo "note: the environment sets ${env_wins[*]}, which wins over the files; unset it there for the saved value" >&2

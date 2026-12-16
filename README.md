@@ -1357,7 +1357,12 @@ visible. At a terminal it asks; `--trust` accepts it up front; a launch with
 no one to ask (no terminal, or `NO_PAUSE=1`) refuses it. The trusted version
 and copies of the files it names are kept in
 `~/.local/state/agent-vm/trusted/` (`$XDG_STATE_HOME`), and the launch uses
-those copies, not the workspace's files.
+those copies, not the workspace's files: one set per trusted version, never
+changed, so a launch keeps the set it checked; a set no launch has used for an
+hour goes at the next trust. A trust, and a save from `c` at the pause, take
+`~/.local/state/agent-vm/config.lock` for the moment they write, so two
+launches doing either at once wait for each other. It is advisory: editing a
+config file is never blocked, and the change shows at the next launch.
 
 Some settings never come from the project file, trusted or not: those that
 reach the host's data or hold a secret — API keys, `WORK_DIR`, `AGENT_HOME`,

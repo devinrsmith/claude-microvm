@@ -4,11 +4,12 @@
 # quotes), what the project file may set, the user file's permissions, the
 # reserved EXTRA_ENV keys, and the project file's trust — new and changed
 # files refused when nobody can be asked, --trust, the named files' content
-# (a certificate directory's too) covered by it, and a control sequence shown,
+# (a certificate directory's too) covered by it, one set of copies per
+# trusted version, the config lock, and a control sequence shown,
 # not obeyed — and an earlier launch record removed when they refuse a launch.
 { pkgs, runner }:
 
-pkgs.runCommand "config-files" { nativeBuildInputs = [ pkgs.diffutils ]; } ''
+pkgs.runCommand "config-files" { nativeBuildInputs = [ pkgs.diffutils pkgs.util-linux ]; } ''
   R=${runner}/bin/microvm-run
   fail=0
   ok ()  { echo "ok: $1"; }
@@ -131,12 +132,38 @@ pkgs.runCommand "config-files" { nativeBuildInputs = [ pkgs.diffutils ]; } ''
   grep -q "project file .*(trusted)" "$TMPDIR/out" && ok "trusted, then" || bad "not trusted after --trust: $(cat "$TMPDIR/out")"
   # A named file is used as the trusted copy, from the trust state.
   _al="$(row EGRESS_ALLOWLIST | awk '{print $NF}')"
-  case "$_al" in "$H/.local/state/agent-vm/trusted/"*/files/EGRESS_ALLOWLIST) ok "the allowlist is the trusted copy" ;; *) bad "the allowlist is $_al" ;; esac
+  case "$_al" in "$H/.local/state/agent-vm/trusted/"*/files.*/EGRESS_ALLOWLIST) ok "the allowlist is the trusted copy" ;; *) bad "the allowlist is $_al" ;; esac
   [ "$(cat "$_al")" = example.org ] && ok "the copy holds what was trusted" || bad "the copy holds $(cat "$_al")"
   # A change to a named file alone is a change: shown as a diff, refused.
   echo evil.example >> "$P/allow.txt"
   refused "not trusted (new, or changed since it was)" run "$R"
   grep -q "^+evil.example" "$TMPDIR/err" && ok "the change is shown as a diff" || bad "no diff: $(cat "$TMPDIR/err")"
+  # Each trusted version keeps copies of its own, never changed: a launch
+  # that checked the first still reads the first after the second is
+  # trusted. Copies no launch has used for an hour go at the next trust;
+  # the old layout (one files/ for every version) is made over, unasked.
+  _e="$(dirname "$(dirname "$_al")")"
+  run "$R" --trust --show-config || bad "--trust: $(cat "$TMPDIR/err")"
+  _al2="$(row EGRESS_ALLOWLIST | awk '{print $NF}')"
+  [ "$_al2" != "$_al" ] && [ "$(cat "$_al")" = example.org ] && [ "$(tail -n1 "$_al2")" = evil.example ] \
+    && ok "a new version's copies, the old ones as they were" || bad "copies: $_al ($(cat "$_al")), $_al2"
+  touch -d '2 hours ago' "$(dirname "$_al")"
+  echo more.example >> "$P/allow.txt"
+  run "$R" --trust --show-config || bad "--trust: $(cat "$TMPDIR/err")"
+  [ ! -e "$_al" ] && [ -e "$_al2" ] && ok "copies unused for an hour go, recent ones stay" || bad "after the next trust: $(ls "$_e")"
+  _al3="$(row EGRESS_ALLOWLIST | awk '{print $NF}')"
+  mv "$(dirname "$_al3")" "$_e/files"
+  show
+  _al4="$(row EGRESS_ALLOWLIST | awk '{print $NF}')"
+  if [ "$_al4" = "$_al3" ] && [ "$(tail -n1 "$_al4")" = more.example ] && [ ! -e "$_e/files" ] && grep -q "project file .*(trusted)" "$TMPDIR/out"; then
+    ok "the old layout: trusted still, its copies made over"
+  else bad "the old layout: $_al4; $(ls "$_e"); $(cat "$TMPDIR/err")"; fi
+  # The trust check takes the config lock: another launch's trust or save
+  # holding it makes this one wait, then give up.
+  exec {_held}>>"$H/.local/state/agent-vm/config.lock"; flock -x "$_held"
+  refused "another launch has held ~/.local/state/agent-vm/config.lock for 1s" show _CFG_LOCK_WAIT=1
+  exec {_held}>&-
+  show && ok "the lock free again: the check goes on" || bad "after the lock: $(cat "$TMPDIR/err")"
   # NO_PAUSE=1 on a terminal is automation too; covered by the same branch.
   # A control sequence in the file is shown, not sent to the terminal.
   printf '# \033[2Khidden\nEGRESS_POLICY=enforce\n' > "$P/.agent-vm.conf"
@@ -153,7 +180,7 @@ pkgs.runCommand "config-files" { nativeBuildInputs = [ pkgs.diffutils ]; } ''
     && ok "a certificate directory is shown with its files" || bad "the certificates were not shown: $(cat "$TMPDIR/err")"
   run "$R" --trust --show-config || bad "--trust: $(cat "$TMPDIR/err")"
   _ca="$(row EXTRA_CA_CERTS | awk '{print $NF}')"
-  case "$_ca" in "$H/.local/state/agent-vm/trusted/"*/files/EXTRA_CA_CERTS) ok "the certificates are the trusted copies" ;; *) bad "EXTRA_CA_CERTS is $_ca" ;; esac
+  case "$_ca" in "$H/.local/state/agent-vm/trusted/"*/files.*/EXTRA_CA_CERTS) ok "the certificates are the trusted copies" ;; *) bad "EXTRA_CA_CERTS is $_ca" ;; esac
   [ "$(cat "$_ca/a.pem")" = PEM-ONE ] && ok "the copy holds what was trusted" || bad "the copy holds $(cat "$_ca/a.pem")"
   echo "PEM-TWO" > "$P/certs/b.pem"
   refused "not trusted (new, or changed since it was)" run "$R"
