@@ -1387,6 +1387,27 @@ guest gets — and may not set what says *where* a launch runs (`WORK_DIR`,
 profile. `.agent-vm.conf` may only name a built-in profile; settings of the
 project's own go in `.agent-vm.conf` itself.
 
+#### Configure at the pause
+
+At the pause before boot, `c` and Enter opens a menu of the settings a
+launch is usually adjusted by: the profile, the egress mode, the built-in allowlists,
+the budget, the workspace and agent-home modes, the write guard, memory,
+vCPUs and the time limit. Each shows its value, where that came from and its
+help. Then the changes go:
+
+- **for this launch only**, as if set in the environment;
+- **to your user file**, or **to `.agent-vm.conf`**: one `KEY=value` line
+  per setting, replacing the one that was there, every other line and
+  comment kept. A new user file is mode 600. An empty value removes the
+  line.
+
+The launch then stops what it started and starts over, with the environment
+and arguments it was started with: the files are read again, the contract
+shows the new settings, and a changed `.agent-vm.conf` is shown for trust,
+as any change to it is. A setting the environment sets still wins over a
+file; the menu says so. The menu writes nothing but those files, which work
+without it.
+
 A wrapper script that exports settings and runs `nix run …` shrinks to the
 user file and one pinned `nix run`.
 
@@ -1417,7 +1438,7 @@ protection there, is refused.
 | `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) | no |
 | `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) | yes |
 | `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` | yes |
-| `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) | yes |
+| `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints; `c` there configures — see [Configure at the pause](#configure-at-the-pause)). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) | yes |
 | `ENABLE_CRI` | Comma-separated list of container runtimes to activate: `containerd`, `crun`, `crio`, `docker`, `podman` | (disabled) | yes |
 | `CRI_STORAGE_SIZE` | Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support) | `30720` (30 GiB) | yes |
 | `REGISTRY_MIRRORS` | Registry mirrors for the container runtimes, comma-separated `<registry>=http[s]://<host>[:<port>]`, e.g. `docker.io=http://10.0.2.2:5101`. A mirror on the host's loopback needs `HOST_LOOPBACK=1`. Each runtime tries the mirror first and falls back to the registry. Ignored under `shadow`/`enforce` — see [Registry mirrors](#registry-mirrors) | (none) | yes |

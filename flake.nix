@@ -329,6 +329,7 @@
             egress-endpoints = ./scripts/launcher/parts/egress-endpoints.sh;
             egress-allowlist = ./scripts/launcher/parts/egress-allowlist.sh;
             egress-proxy-config = ./scripts/launcher/parts/egress-proxy-config.sh;
+            configure = ./scripts/launcher/parts/configure.sh;
           };
           parts = lib.mapAttrs (n: f: lib.removeSuffix "\n"
             (fillPlaceholdersWith { extra = mainText + partsText; } "scripts/launcher/parts/${n}.sh" [ f ] launcherValues)) partFiles;
@@ -354,6 +355,8 @@
             coreutils = "${pkgs.coreutils}";
             diffutils = "${pkgs.diffutils}";
             gawk = "${pkgs.gawk}";
+            bash = "${pkgs.bash}";
+            gum = "${pkgs.gum}";
             gnugrep = "${pkgs.gnugrep}";
             gnused = "${pkgs.gnused}";
             jq = "${pkgs.jq}";
@@ -439,6 +442,12 @@
               fi'';
             passtArgs = lib.escapeShellArgs passtArgs;
             passtNoHostLoopback = lib.escapeShellArgs passtNoHostLoopback;
+            # The configure step's menu (parts/configure.sh): the settings it
+            # offers, their help, types and choices.
+            configureTables = settingsLib.ui {
+              skip = lib.optional (egressMetered == [ ]) "API_BUDGET_TOKENS";
+              profileNames = profilesLib.names;
+            };
           };
         # microvm-stop beside microvm-run, so a launch can name it in its
         # contract and result/bin/ has both.
@@ -615,6 +624,12 @@
       checks = forSystems (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
         module-hardening = import ./tests/module-hardening.nix { inherit pkgs; };
         settings-checks = import ./tests/settings-checks.nix {
+          inherit pkgs;
+          runner = self.packages.${system}.claude;
+        };
+        # Configure at the pause (scripts/launcher/parts/configure.sh), with
+        # gum answered by a script.
+        configure = import ./tests/configure.nix {
           inherit pkgs;
           runner = self.packages.${system}.claude;
         };

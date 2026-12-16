@@ -111,6 +111,34 @@
           fi
         }
 
+        # How this launcher was started, for the configure step's fresh start
+        # (parts/configure.sh): its arguments, and — in the first run, before
+        # anything here exports a setting — its environment and directory.
+        # The environment is kept in a file removed at once, open on a
+        # descriptor that the scope's re-exec inherits, and only the
+        # descriptor's number is exported. It holds the API keys, so it is
+        # not put in an argument list, which any local user can read in
+        # /proc; and not exported as one string, which past 128 KiB would
+        # make every later exec fail. Closed after the pause (70-contract.sh),
+        # so QEMU does not inherit it; the daemons are units, which do not.
+        # Without it, configure is not offered.
+        _MICROVM_ARGV0="$0"
+        _MICROVM_ARGS=("$@")
+        if [ -z "${_MICROVM_SCOPE:-}" ]; then
+          unset _MICROVM_ENV0_FD
+          if _f="$(umask 077; mktemp 2>/dev/null)"; then
+            # No redirection of exec's own here: on an exec without a
+            # command, a 2>/dev/null would stay for the rest of the run.
+            exec {_MICROVM_ENV0_FD}<>"$_f"
+            rm -f -- "$_f"
+            export -p >&"$_MICROVM_ENV0_FD"
+            _MICROVM_PWD0="$PWD"
+            export _MICROVM_ENV0_FD _MICROVM_PWD0
+          fi
+        elif ! [[ "${_MICROVM_ENV0_FD:-}" =~ ^[0-9]+$ ]] || ! [ -r "/dev/fd/$_MICROVM_ENV0_FD" ]; then
+          unset _MICROVM_ENV0_FD
+        fi
+
         # The launcher's own arguments: one-off actions. The agent's go in
         # AGENTS_ARGS.
         _ARG_SHOW=0 _ARG_TRUST=0

@@ -1,3 +1,4 @@
+@av:part-configure@
         # --- Session contract (Phase 11): what this run can reach, printed
         # before boot so a surprise is visible while it is still cheap. Names
         # only for credentials — values never appear here.
@@ -206,8 +207,35 @@
         # it away, so pause on it — but only with a terminal to read it and a
         # human to press the key. A pipe or NO_PAUSE=1 skips straight to boot;
         # a one-shot run (AGENTS_ARGS with -p) started at a terminal still waits.
+        # At the pause, c configures (parts/configure.sh): with changes, this
+        # launch stops what it started and starts over, so the contract is
+        # shown again for the new settings.
         if [ -t 0 ] && [ "${NO_PAUSE:-0}" != "1" ]; then
-          read -r -p "press Enter to boot (NO_PAUSE=1 to skip this) … " _ || true
+          while :; do
+            read -r -p "press Enter to boot, or c and Enter to configure (NO_PAUSE=1 to skip this) … " _ans || _ans=""
+            case "$_ans" in
+              c|C)
+                if [ -z "${_MICROVM_ENV0_FD:-}" ]; then
+                  echo "configure is not available: the launcher could not keep the environment it started with (no temporary file)" >&2
+                elif _configure; then
+                  echo "starting over with the new settings" >&2
+                  cleanup
+                  trap - EXIT
+                  # Its locks are this launch's: the next one takes its own.
+                  for _fd in "${_INSTANCE_LOCK_FD:-}" "${_EPHEMERAL_LOCK_FD:-}"; do
+                    if [ -n "$_fd" ]; then exec {_fd}>&-; fi
+                  done
+                  _relaunch ${_UI_ENV+"${_UI_ENV[@]}"}
+                fi ;;
+              *) break ;;
+            esac
+          done
+        fi
+        # The start's environment is for starting over at the pause, which
+        # is past: nothing after this, QEMU least of all, gets it.
+        if [ -n "${_MICROVM_ENV0_FD:-}" ]; then
+          exec {_MICROVM_ENV0_FD}<&-
+          unset _MICROVM_ENV0_FD
         fi
 
         # The launch record, as of boot. Names only, never values, as in the
