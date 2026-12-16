@@ -58,7 +58,13 @@
         # $CRI_IMG is used as sed replacement text below. Escape characters
         # that are special on the replacement side (\, &) and the | delimiter
         # so a path with such characters can't corrupt the generated command.
-        _CRI_IMG_ESC=$(printf '%s' "$CRI_IMG" | @av:gnused@/bin/sed -e 's/[\\&|]/\\&/g')
+        # Every value put into a replacement below goes through _sed_rep: a
+        # \, & or | in it would otherwise be sed's own, and break the
+        # expression or change what it writes. (What QEMU's command line
+        # cannot take at all, a ', a comma or a newline, was refused where
+        # the paths were made.)
+        _sed_rep () { printf '%s' "$1" | @av:gnused@/bin/sed -e 's/[\\&|]/\\&/g'; }
+        _CRI_IMG_ESC="$(_sed_rep "$CRI_IMG")"
         @av:storeImgEsc@
 
         # Build sed arguments for QEMU runner
@@ -67,17 +73,20 @@
           -e "s|microvm@@av:hostname@|microvm@$VM_ID|g"
           -e "s|-name @av:hostname@|-name $VM_ID|g"
           # Paths and sockets
-          -e "s|/tmp/@av:hostname@-work|$WORK|g"
-          -e "s|@av:hostname@-virtiofs-work.sock|$SOCK|g"
-          -e "s|/tmp/@av:hostname@-home|$AGENT_DIR|g"
-          -e "s|@av:hostname@-virtiofs-agent-home.sock|$AGENT_SOCK|g"
-          -e "s|/tmp/@av:hostname@-instance|$INSTANCE_GUEST|g"
-          -e "s|@av:hostname@-virtiofs-instance.sock|$GUEST_SOCK|g"
+          -e "s|/tmp/@av:hostname@-work|$(_sed_rep "$WORK")|g"
+          -e "s|@av:hostname@-virtiofs-work.sock|$(_sed_rep "$SOCK")|g"
+          -e "s|/tmp/@av:hostname@-home|$(_sed_rep "$AGENT_DIR")|g"
+          -e "s|@av:hostname@-virtiofs-agent-home.sock|$(_sed_rep "$AGENT_SOCK")|g"
+          -e "s|/tmp/@av:hostname@-instance|$(_sed_rep "$INSTANCE_GUEST")|g"
+          -e "s|@av:hostname@-virtiofs-instance.sock|$(_sed_rep "$GUEST_SOCK")|g"
           @av:shareSockSedArgs@
           # QEMU's QMP socket: microvm.socket is a relative "<hostname>.sock",
           # which would land in whatever directory the launcher runs from, and
           # two launches from one directory would take it from each other.
-          -e "s|-qmp unix:@av:hostname@.sock,|-qmp unix:$QMP_SOCK,|g"
+          # microvm.nix leaves the argument unquoted (it is all characters the
+          # shell takes as they are), so the path is quoted here: an & or | in
+          # the runtime dir would otherwise be the shell's.
+          -e "s|-qmp unix:@av:hostname@.sock,|-qmp 'unix:$(_sed_rep "$QMP_SOCK")',|g"
           # Tighter seccomp than microvm.nix's plain `-sandbox on`: no obsolete
           # syscalls, no affinity or scheduler changes. spawn stays allowed:
           # the sealed netdev's guestfwd forks socat per guest connection.

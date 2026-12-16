@@ -266,7 +266,7 @@
           virtiofsd = pkgs.virtiofsd;
           hostname = "${agentName}-vm";
           apiKeyForwarding = lib.concatStringsSep "\n" (map (var:
-            ''[ -n "''${${var}:-}" ] && echo "${var}=''${${var}}" >> "$INSTANCE_ENV"''
+            ''[ -n "''${${var}:-}" ] && printf '%s=%q\n' ${var} "''${${var}}" >> "$INSTANCE_ENV"''
           ) apiKeyVars);
           # Bash fragments for the shadow/enforce wiring, one per endpoint.
           # keyEnv is decided at launch: the var's presence on the host picks
@@ -394,6 +394,7 @@
             };
             settingsSeed = if settingsFile != null then optional "settings-seed.sh" {
               inherit settingsFile;
+              flock = "${pkgs.util-linux}/bin/flock";
               settingsJsonCheck = lib.optionalString (lib.hasSuffix ".json" settingsFile)
                 (optional "settings-json-check.sh" { jq = "${pkgs.jq}"; });
             } else ''
@@ -401,7 +402,7 @@
                 echo "warning: AGENT_SETTINGS is not supported for the ${agentName} flavor — ignored" >&2
               fi'';
             storeOverlayVolume = lib.optionalString storeDiskBacked (optional "store-overlay-volume.sh" { });
-            storeImgEsc = lib.optionalString storeDiskBacked ''_STORE_IMG_ESC=$(printf '%s' "$STORE_IMG" | ${pkgs.gnused}/bin/sed -e 's/[\\&|]/\\&/g')'';
+            storeImgEsc = lib.optionalString storeDiskBacked ''_STORE_IMG_ESC="$(_sed_rep "$STORE_IMG")"'';
             storeSedArgs = lib.optionalString storeDiskBacked
               (optional "store-sed-args.sh" { defaultStoreSize = toString defaultStoreSize; });
             storeResources = lib.optionalString storeDiskBacked " · writable store \${VM_STORE_SIZE} MiB, fresh each boot";
@@ -420,7 +421,7 @@
             shareMountPoints = shareArray (s: s.mountPoint);
             writableShareVars = lib.concatMapStringsSep " " (s: s.var) (lib.filter (s: !s.readOnly) sharesList);
             allShareVars = lib.concatMapStringsSep " " (s: s.var) sharesList;
-            shareSockSedArgs = lib.concatMapStrings (s: ''-e "s|${hostname}-virtiofs-share-${s.name}.sock|''${_SHARE_SOCK[${toString s.idx}]}|g"
+            shareSockSedArgs = lib.concatMapStrings (s: ''-e "s|${hostname}-virtiofs-share-${s.name}.sock|$(_sed_rep "''${_SHARE_SOCK[${toString s.idx}]}")|g"
             '') sharesList;
 
             # Egress: the proxy's endpoints, the guest's view of them, the

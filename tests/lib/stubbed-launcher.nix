@@ -73,7 +73,7 @@ rec {
     exit 0 ;;
   esac
   for a in "$@"; do case "$a" in --socket-path=*) sock="''${a#--socket-path=}" ;; esac; done
-  ${pkgs.socat}/bin/socat UNIX-LISTEN:"$sock",fork /dev/null &
+  ${pkgs.socat}/bin/socat UNIX-LISTEN:"$(printf '%s' "$sock" | ${pkgs.gnused}/bin/sed -e 's/[^[:alnum:]/._-]/\\&/g')",fork /dev/null &
   echo $! > "$LOG/$unit.pid"
   EOF
   # setsid: the real one, after SETSID_DELAY seconds if that is set — a stop
@@ -115,6 +115,7 @@ rec {
   cat > $STUBS/qemu <<'EOF'
   #!${pkgs.bash}/bin/bash
   cat "$1" > "$LOG/qemu.sh"
+  umask > "$LOG/umask"
   dir=$(sed -n 's/^--shared-dir=//p' "$LOG"/*-guest.args)
   echo "$dir" > "$LOG/exported"
   cp -a "$dir" "$LOG/boot"
@@ -129,8 +130,8 @@ rec {
   # power button or quit — the button is ignored with QMP_IGNORE_POWERDOWN=1,
   # as by a guest that does not react to it. Each command goes to $LOG/qmp.
   if [ -n "''${QMP:-}" ]; then
-    qmp=$(grep -o -- '-qmp unix:[^,]*' "$LOG/qemu.sh" | head -1); qmp="''${qmp#-qmp unix:}"
-    ${pkgs.socat}/bin/socat UNIX-LISTEN:"$qmp",fork EXEC:"$STUBS/qmp" &
+    qmp=$(grep -o -- "-qmp 'unix:[^']*" "$LOG/qemu.sh" | head -1); qmp="''${qmp#"-qmp 'unix:"}"
+    ${pkgs.socat}/bin/socat UNIX-LISTEN:"$(printf '%s' "$qmp" | ${pkgs.gnused}/bin/sed -e 's/[^[:alnum:]/._-]/\\&/g')",fork EXEC:"$STUBS/qmp" &
     listener=$!
   fi
   touch "$LOG/started"
@@ -146,6 +147,11 @@ rec {
   echo '{"QMP": {"version": {}, "capabilities": []}}'
   while IFS= read -r line; do
     echo "$line" >> "$LOG/qmp"
+    # QMP_OBJECT_GONE=1: object-del finds nothing, as when an earlier one
+    # took the object off and its reply was lost.
+    case "$line" in *object-del*) if [ -n "''${QMP_OBJECT_GONE:-}" ]; then
+      echo "{\"error\": {\"class\": \"GenericError\", \"desc\": \"object 'egress-dump' not found\"}}"; continue
+    fi ;; esac
     echo '{"return": {}}'
     case "$line" in
       *system_powerdown*) [ -n "''${QMP_IGNORE_POWERDOWN:-}" ] || touch "$LOG/powered-off" ;;

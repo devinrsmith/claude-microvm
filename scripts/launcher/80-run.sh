@@ -73,6 +73,49 @@
           _TIMEOUT_PID=$!
         fi
 
+        # --- The capture's cap (EGRESS_PCAP_MAX, monitor and alert) ---
+        # The capture grows with the guest's traffic for as long as the
+        # launch runs, on the host's disk. A watcher started with the VM looks
+        # at its size every five seconds, and once it has reached the cap
+        # takes the capture off the netdev (QMP object-del, which closes the
+        # file whole): the VM goes on, the capture holds what came before, and
+        # capture-capped in the instance dir tells the report to say so. A
+        # QMP that does not answer is tried again at the next look; one that
+        # says the capture is not there any more answers an earlier try
+        # whose reply was lost.
+        _CAPTURE_PID=""
+        if [ "$EGRESS_POLICY" = monitor ] || [ "$EGRESS_POLICY" = alert ]; then
+          (
+            trap - EXIT
+            exec {_INSTANCE_LOCK_FD}>&-
+            if [ -n "${_EPHEMERAL_LOCK_FD:-}" ]; then exec {_EPHEMERAL_LOCK_FD}<&-; fi
+            trap 'trap "" TERM HUP; for _j in $(jobs -p); do kill "$_j" 2>/dev/null || true; done; wait; exit 0' TERM HUP
+            _max=$((10#$EGRESS_PCAP_MAX * 1048576))
+            # socat reads its own syntax in an address (a : separates
+            # parameters, ! and brackets mean more), so the path is escaped
+            # for it: a backslash before anything but [[:alnum:]/._-].
+            _qmp_addr="UNIX-CONNECT:$(printf '%s' "$QMP_SOCK" | @av:gnused@/bin/sed -e 's/[^[:alnum:]/._-]/\\&/g')"
+            while :; do
+              [ -e "$INSTANCE_DIR/lock" ] || exit 0
+              if @av:util-linux@/bin/flock -n "$INSTANCE_DIR/lock" true 2>/dev/null; then exit 0; fi
+              _sz="$(stat -c %s -- "$EGRESS_PCAP" 2>/dev/null || echo 0)"
+              if [ "$_sz" -ge "$_max" ]; then
+                _r="$(printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"object-del","arguments":{"id":"egress-dump"}}' \
+                      | @av:socat@/bin/socat -t 2 - "$_qmp_addr" 2>/dev/null &
+                      wait "$!")" || _r=""
+                if [ "$(grep -c '"return"' <<< "$_r")" -ge 2 ] || grep -qF "'egress-dump' not found" <<< "$_r"; then
+                  echo "$_sz" > "$INSTANCE_DIR/capture-capped"
+                  echo "EGRESS_PCAP_MAX: the capture has reached $EGRESS_PCAP_MAX MiB and stops here; the VM goes on" >&2
+                  exit 0
+                fi
+              fi
+              sleep 5 &
+              wait "$!" || true
+            done
+          ) </dev/null &
+          _CAPTURE_PID=$!
+        fi
+
         # --- The terminal's size, for the guest's console ---
         # QEMU's virtconsole tells the guest no size (cols and rows are 0, and
         # stay 0), so the console keeps the one its login asked the terminal
@@ -99,7 +142,7 @@
           mkfifo -m 600 "$_WINSIZE.in"
           ln -s /dev/null "$_WINSIZE.out"
           _SED_ARGS+=(
-            -e "s|-device 'virtconsole,chardev=stdio'|& -chardev 'pipe,id=winsize,path=$_WINSIZE' -device 'virtserialport,chardev=winsize,name=org.agentvm.winsize'|"
+            -e "s|-device 'virtconsole,chardev=stdio'|& -chardev 'pipe,id=winsize,path=$(_sed_rep "$_WINSIZE")' -device 'virtserialport,chardev=winsize,name=org.agentvm.winsize'|"
           )
           exec {_TTY_FD}<&0
           (
@@ -147,8 +190,12 @@
         exec {_QEMU_LOCK_FD}>"$INSTANCE_DIR/qemu.lock"
         @av:util-linux@/bin/flock -n "$_QEMU_LOCK_FD"
 
-        # Run QEMU with corrected paths
+        # Run QEMU with corrected paths. Under umask 077: the runner makes the
+        # CRI and store images, which hold container layers and the guest's
+        # writable store, and QEMU its sockets; the reports after it are
+        # the user's alone too.
         _VM_RC=0
+        umask 077
         bash <(@av:gnused@/bin/sed "${_SED_ARGS[@]}" @av:runner@/bin/microvm-run) || _VM_RC=$?
         exec {_QEMU_LOCK_FD}>&-
         _QEMU_LOCK_FD=""
@@ -173,6 +220,9 @@
             @av:egressReport@/bin/egress-report summarize "$EGRESS_PCAP" \
               ${_EGRESS_ALLOWLIST_FILE:+--allowlist} ${_EGRESS_ALLOWLIST_FILE:+"$_EGRESS_ALLOWLIST_FILE"} \
               > "$_EGRESS_REPORT" 2>&1 || _EGRESS_RC=$?
+            if [ -f "$INSTANCE_DIR/capture-capped" ]; then
+              echo "note: the capture reached EGRESS_PCAP_MAX=$EGRESS_PCAP_MAX MiB and was stopped there: traffic after that is not in this report" >> "$_EGRESS_REPORT"
+            fi
             ln -sfn "$(basename "$_EGRESS_REPORT")" "$EGRESS_DIR/latest.report.txt"
             echo
             cat "$_EGRESS_REPORT"

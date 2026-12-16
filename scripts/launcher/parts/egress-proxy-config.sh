@@ -6,7 +6,11 @@
                 + (if .credential.env then {keyEnv: .credential.env} else {keyFile: .credential.file} end)
                 + (if .authScheme then {authScheme} else {} end) + (if .authUser then {authUser} else {} end) | tojson) | join(",")' <<< "${_EGRESS_USER_EPS:-[]}")"
             if [ -n "$_EGRESS_EP_USER" ]; then _EGRESS_EPS="$_EGRESS_EPS,$_EGRESS_EP_USER"; fi
-            cat > "$_EGRESS_PROXY_CFG" <<EOF
-{"listen":"127.0.0.1:0","mode":"$_EGRESS_PROXY_MODE","allowlistFile":"$_EGRESS_ALLOWLIST_FILE","auditLog":"$EGRESS_AUDIT","portFile":"$_EGRESS_PORTFILE","usageFile":"$_EGRESS_USAGE_FILE","endpoints":[${_EGRESS_EPS#,}]}
-EOF
+            # Paths as jq strings, not pasted into the text: a \ or " in the
+            # agent home would otherwise break the JSON, or add to it.
+            @av:jq@/bin/jq -cn --arg mode "$_EGRESS_PROXY_MODE" --arg allow "$_EGRESS_ALLOWLIST_FILE" \
+              --arg audit "$EGRESS_AUDIT" --arg port "$_EGRESS_PORTFILE" --arg usage "$_EGRESS_USAGE_FILE" \
+              --argjson endpoints "[${_EGRESS_EPS#,}]" \
+              '{listen: "127.0.0.1:0", mode: $mode, allowlistFile: $allow, auditLog: $audit, portFile: $port, usageFile: $usage, endpoints: $endpoints}' \
+              > "$_EGRESS_PROXY_CFG"
             chmod 600 "$_EGRESS_PROXY_CFG"

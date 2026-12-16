@@ -14,7 +14,7 @@
 # hatch. A VM still running off this image keeps its own open fd, so the
 # unlink below does not disturb it.
 STORE_STATE_DIR="$AGENT_DIR-store"
-mkdir -p "$STORE_STATE_DIR"
+_private_dir "$STORE_STATE_DIR"
 STORE_IMG="$STORE_STATE_DIR/nix-store-overlay.img"
 rm -f "$STORE_IMG"
 

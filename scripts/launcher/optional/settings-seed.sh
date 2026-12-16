@@ -16,6 +16,11 @@ if [ -n "${AGENT_SETTINGS:-}" ]; then
     exit 1
   fi
   @av:settingsJsonCheck@
+  # Two launches on one project share the agent home, and would otherwise
+  # both read the hash, copy and write it at once. The host's flock on the
+  # home itself (a lock the guest cannot take) makes them take turns.
+  exec {_SEED_LOCK_FD}<"$AGENT_DIR"
+  @av:flock@ "$_SEED_LOCK_FD"
   _SETTINGS_DEST="$AGENT_DIR/@av:settingsFile@"
   _SETTINGS_HASH="$(sha256sum < "$AGENT_SETTINGS" | cut -c1-16)"
   _SEEDED_HASH=""
@@ -33,4 +38,5 @@ if [ -n "${AGENT_SETTINGS:-}" ]; then
     echo "$_SETTINGS_HASH" > "$AGENT_DIR/.microvm-settings.hash"
     echo "seeded @av:settingsFile@ from $AGENT_SETTINGS"
   fi
+  exec {_SEED_LOCK_FD}<&-
 fi

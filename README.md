@@ -372,11 +372,15 @@ Two cases call for something other than the default:
 
 ### Home directory persistence
 
-Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/by-name/<name>/home` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
+Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. Two running at once share it live: what the agent keeps there (sign-ins, sessions, settings) is read and written by both. What the launcher itself seeds into it takes turns between them: `AGENT_SETTINGS` under a lock on the host, and the notes appended to `~/.claude/CLAUDE.md` under `~/.microvm-seed.lock` on the share, so each is written once. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/by-name/<name>/home` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
 
 ```sh
 AGENT_HOME=~/.my-agent-home make claude.run
 ```
+
+All of this is yours alone: the `<agent>-microvm` directory, each agent home the launcher makes, and the `-cri`, `-store` and `-egress` directories next to a home are `700`, and the disk images in them `600`. A launch tightens any of these that an older launcher left readable to others, and stops if it can't (one of them belongs to someone else). An `AGENT_HOME` you name keeps the mode it has, so make it `700` yourself if others can log in to the machine.
+
+The disk images and the VM's sockets go into QEMU's command line, which cannot take a `'`, a comma or a newline in a path: a launch whose `AGENT_HOME`, `XDG_DATA_HOME` or `XDG_RUNTIME_DIR` has one is refused before anything starts. Any other character is fine.
 
 This mounts the host directory at `/home/agent` inside the guest via a second virtiofs share with the same unprivileged UID/GID mapping.
 
@@ -942,6 +946,16 @@ to ~1.8 KiB, and SNI extraction needs the whole thing — while bulk transfers
 `<agent-home>-egress/` (a host-only directory, never shared into the guest),
 and the raw capture is deleted — set `EGRESS_KEEP_PCAP=1` to keep it.
 
+The capture grows with the guest's traffic, on the host's disk, for as long as
+the session runs: once it has reached `EGRESS_PCAP_MAX` (default 1024 MiB)
+it is stopped, the VM goes on, and the report says that traffic after that
+point is not in it. The size is looked at every five seconds, so the capture
+can end up past the cap by what the guest sent in between: a threshold, not
+a quota.
+Nothing caps what the guest writes to its shares, though: `/work` and the
+agent home are host directories, with the host filesystem's free space and
+quotas, if it has any, as their only limit.
+
 All egress files live in a host-only sibling of the agent home,
 `~/.local/share/<agent>-microvm/<project>-<hash>-egress/`, one set per
 session (`session-<timestamp>-<id>.{report.txt,alerts.log,allowlist}`). The
@@ -1463,6 +1477,7 @@ protection there, is refused.
 | `EGRESS_ENDPOINTS` | JSON file of user-defined credentialed endpoints for `shadow`/`enforce` — a forge, a registry, an internal API: the credential stays with the proxy on the host, the guest gets `EGRESS_ENDPOINT_<NAME>_URL`, and `git: true` routes the forge's git URLs there. Refused in the other modes. See [User-defined endpoints](#user-defined-endpoints-egress_endpoints) | (none) | no |
 | `EGRESS_BUILTIN_TUNNEL` | `open` or `closed`: the `CONNECT` tunnel to the built-in model endpoints' hosts in `shadow`/`enforce`. Closed, a token of the guest's own reaches only the endpoint's paths and budget in `enforce` (`shadow` records the tunnel and lets it through). Unset, Claude's (`api.anthropic.com`) is closed and Gemini's and Codex's are open; `open` restores the tunnel, e.g. for claude.ai connectors. See [Sealed modes](#sealed-modes-shadow-and-enforce) | (per endpoint) | yes |
 | `EGRESS_KEEP_PCAP` | Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) | yes |
+| `EGRESS_PCAP_MAX` | The size, in MiB, at which the capture in `monitor`/`alert` is stopped (the VM goes on), with the report saying that traffic after it is not in it. A threshold looked at every five seconds, not a quota: the capture can pass it by what the guest sends in that time | `1024` | yes |
 | `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` | yes |
 | `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) | literal values only |
 | `PROFILE` | A profile: `develop` or `audit`, built in, or the path of a profile file. Its settings fill those no other layer sets; `.agent-vm.conf` may name a built-in one only — see [Profiles](#profiles) | (none) | yes |
