@@ -2,9 +2,9 @@
 # session reaches the agent's model endpoints and whatever EGRESS_ALLOW /
 # EGRESS_ALLOWLIST name, and nothing else.
 #
-# The allowlist assembly and the proxy config are generated shell in the
-# launcher; both regions are extracted from the *built* runner, as
-# egress-config does, and the result is served by the real egress-proxy:
+# The allowlist assembly and the proxy config are parts of the launcher
+# (scripts/launcher/parts/), sourced as the built runner has them, filled in
+# (its passthru.parts), and the result is served by the real egress-proxy:
 #
 #   - by default the built-in lists are in the session allowlist;
 #   - EGRESS_BUILTIN=0 leaves them out, keeps EGRESS_ALLOW, and says so in
@@ -17,12 +17,8 @@
 
 pkgs.runCommand "egress-builtin" { nativeBuildInputs = [ pkgs.curl pkgs.jq ]; } ''
   script=${runner}/bin/microvm-run
-  region () {
-    awk "/# BEGIN $1/{f=1;next} /# END $1/{f=0} f" "$script" > "$1.sh"
-    [ -s "$1.sh" ] || { echo "FAIL: no $1 region in the runner — did the markers move?" >&2; exit 1; }
-  }
-  region egress-allowlist
-  region egress-proxy-config
+  cp ${runner.parts.egress-allowlist} egress-allowlist.sh
+  cp ${runner.parts.egress-proxy-config} egress-proxy-config.sh
 
   fail=0
   ok ()  { echo "ok: $1"; }

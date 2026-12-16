@@ -1,5 +1,5 @@
 # The launcher's settings checks, generated from lib/settings.nix: the
-# region between their markers is cut out of the *built* runner and run on
+# runner's copy of them (passthru.parts.settings-checks) is run on
 # values of each type, accepted and refused, and on the egress modes that
 # read a setting (an error, or a warning that it is ignored). A few refused
 # values then go to the whole launcher, which must stop before it starts
@@ -8,8 +8,8 @@
 
 pkgs.runCommand "settings-checks" { } ''
   script=${runner}/bin/microvm-run
-  awk '/# --- Settings: generated from lib\/settings.nix ---/{f=1} f; /# --- end of the generated settings checks ---/{f=0}' "$script" > settings.sh
-  [ -s settings.sh ] || { echo "FAIL: no generated settings region in the runner — did the markers move?" >&2; exit 1; }
+  # The generated checks as the runner has them (passthru.parts).
+  cp ${runner.parts.settings-checks} settings.sh
 
   fail=0
   ok ()  { echo "ok: $1"; }

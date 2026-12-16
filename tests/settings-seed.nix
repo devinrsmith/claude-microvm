@@ -4,20 +4,15 @@
 # refusal of bad input — and every one of those is a runtime behaviour of the
 # generated shell, invisible to eval-level assertions.
 #
-# The region is extracted from the *built* claude runner rather than from
-# scripts/launcher/, so its placeholders are filled as in a launch. Only the
+# The block is the claude runner's own (passthru.parts.settings-seed), its
+# placeholders filled as in a launch. Only the
 # claude runner is used: the settingsFile == null branch is a two-line
 # warning, and exercising it would pull a second full VM closure into this
 # check to grep one string.
 { pkgs, lib, runner }:
 
 pkgs.runCommand "settings-seed" { } ''
-  script=${runner}/bin/microvm-run
-  awk '/# BEGIN settings-seed/{f=1;next} /# END settings-seed/{f=0} f' "$script" > seed.sh
-  if [ ! -s seed.sh ]; then
-    echo "FAIL: no settings-seed region found in the runner — did the markers move?" >&2
-    exit 1
-  fi
+  cp ${runner.parts.settings-seed} seed.sh
 
   export AGENT_DIR=$TMPDIR/agent
   mkdir -p "$AGENT_DIR"

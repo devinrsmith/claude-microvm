@@ -199,6 +199,17 @@
             _over=$(grep -c '"decision":"over_budget"' "$EGRESS_AUDIT" 2>/dev/null) || _over=0
             # microvm-policy v0.8.0+: the host's own addresses, refused in both modes.
             _hostlocal=$(grep -c '"decision":"host_local"' "$EGRESS_AUDIT" 2>/dev/null) || _hostlocal=0
+            # microvm-policy v0.10.0+: past auditLogMaxBytes the proxy stops
+            # logging decisions and writes one audit_log_capped line; its
+            # usage file says how many it counted without logging. The counts
+            # above are then of the logged ones only.
+            _capped=false _unlogged=0
+            if [ -n "$EGRESS_USAGE" ] && [ -f "$EGRESS_USAGE" ]; then
+              _unlogged=$(@av:jq@/bin/jq -r '.audit.dropped // 0' "$EGRESS_USAGE" 2>/dev/null) || _unlogged=0
+              [[ "$_unlogged" =~ ^[0-9]+$ ]] || _unlogged=0
+              if [ "$(@av:jq@/bin/jq -r '.audit.capped // false' "$EGRESS_USAGE" 2>/dev/null)" = true ]; then _capped=true; fi
+            fi
+            if grep -q '"msg":"audit_log_capped"' "$EGRESS_AUDIT" 2>/dev/null; then _capped=true; fi
             _over_s=""
             if [ "$_over" -gt 0 ]; then _over_s=", $_over over budget"; fi
             if [ "$_hostlocal" -gt 0 ]; then _over_s="$_over_s, $_hostlocal to the host's own addresses (refused)"; fi
@@ -215,6 +226,9 @@
             fi
             echo
             echo "egress ($EGRESS_POLICY): $_allow allowed, $_deny denied, $_would would-deny$_closed_s$_over_s"
+            if [ "$_capped" = true ]; then
+              echo "  the audit log reached its cap: these are the decisions it holds; $_unlogged more were counted, not logged"
+            fi
             # What the model API cost, per endpoint that saw any traffic.
             if [ -f "$EGRESS_USAGE" ]; then
               @av:jq@/bin/jq -r '.endpoints[] | select(.requests > 0 or .refused > 0)
@@ -272,10 +286,11 @@
             --argjson timedOut "$([ -e "$INSTANCE_DIR/timed-out" ] && echo true || echo false)" \
             --argjson allowed "${_allow:-null}" --argjson denied "${_deny:-null}" --argjson wouldDeny "${_would:-null}" \
             --argjson overBudget "${_over:-null}" --argjson hostLocal "${_hostlocal:-null}" \
+            --argjson complete "$([ "${_capped:-false}" = true ] && echo false || echo true)" --argjson unlogged "${_unlogged:-0}" \
             --rawfile apiUsage "$(if [ -n "$EGRESS_USAGE" ] && [ -f "$EGRESS_USAGE" ]; then echo "$EGRESS_USAGE"; else echo /dev/null; fi)" \
             --arg verdictOutcome "${_VERDICT_OUTCOME:-}" --rawfile verdict "${_VERDICT_FILE:-/dev/null}" \
             '.ended = {at: $at, exitStatus: $status, timedOut: $timedOut,
-                       egressDecisions: (if $allowed == null then null else {allow: $allowed, deny: $denied, wouldDeny: $wouldDeny, overBudget: $overBudget, hostLocal: $hostLocal} end),
+                       egressDecisions: (if $allowed == null then null else {allow: $allowed, deny: $denied, wouldDeny: $wouldDeny, overBudget: $overBudget, hostLocal: $hostLocal, complete: $complete, unlogged: $unlogged} end),
                        apiUsage: (($apiUsage | fromjson? | .endpoints) // null),
                        egressVerdict: (if $verdictOutcome == "" then null
                                        else ($verdict | split("\n")) as $l
