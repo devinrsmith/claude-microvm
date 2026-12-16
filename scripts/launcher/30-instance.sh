@@ -240,7 +240,24 @@
         # /run/user/<4-digit uid>. A runtime dir or namespace long enough to break it
         # would otherwise surface as QEMU or virtiofsd failing to bind, after
         # the daemons before it had started.
+        # The sockets go into QEMU's command line inside '…' and between
+        # commas, where no escaping helps (60-qemu.sh): a ', a comma or a
+        # newline in them is refused here, before anything starts. So is one
+        # in where the agent home will be, for the disk images beside it:
+        # AGENT_HOME, or the data dir of the default homes, whose own names
+        # never have one. (40-daemons.sh checks the home again as resolved.)
+        for _p in "AGENT_HOME=${AGENT_HOME:-}" "XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}"; do
+          case "${_p#*=}" in *[\',$'\n']*)
+            echo "error: ${_p%%=*}=${_p#*=} holds a ', a comma or a newline, which QEMU's command line cannot take for the disk images in it" >&2
+            exit 1 ;;
+          esac
+        done
         for _s in "$QMP_SOCK" "$SOCK" "$AGENT_SOCK" "$GUEST_SOCK" "$NET_SOCK" "${_SHARE_SOCK[@]}"; do
+          case "$_s" in *[\',$'\n']*)
+            echo "error: the socket path $_s holds a ', a comma or a newline, which QEMU's command line cannot take" >&2
+            echo "       it is under XDG_RUNTIME_DIR=$RUNTIME${NAMESPACE:+ and MICROVM_NAMESPACE=$NAMESPACE}; one without them avoids this" >&2
+            exit 1 ;;
+          esac
           if [ "${#_s}" -gt 107 ]; then
             echo "error: socket path too long (${#_s} bytes, the limit is 107): $_s" >&2
             echo "       it is under XDG_RUNTIME_DIR=$RUNTIME${NAMESPACE:+ and MICROVM_NAMESPACE=$NAMESPACE}; a shorter one avoids this" >&2
@@ -284,7 +301,7 @@
         # nor waits twice.
         _end_watchers() {
           local _p
-          for _p in "${_WINSIZE_PID:-}" "${_TIMEOUT_PID:-}"; do
+          for _p in "${_WINSIZE_PID:-}" "${_TIMEOUT_PID:-}" "${_CAPTURE_PID:-}"; do
             if [ -n "$_p" ]; then kill "$_p" 2>/dev/null || true; fi
           done
           # Each forgotten the moment it has been waited for: a hangup during
@@ -297,6 +314,10 @@
           if [ -n "${_TIMEOUT_PID:-}" ]; then
             wait "$_TIMEOUT_PID" 2>/dev/null || true
             _TIMEOUT_PID=""
+          fi
+          if [ -n "${_CAPTURE_PID:-}" ]; then
+            wait "$_CAPTURE_PID" 2>/dev/null || true
+            _CAPTURE_PID=""
           fi
         }
         cleanup() {

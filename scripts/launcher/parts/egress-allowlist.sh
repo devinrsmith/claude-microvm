@@ -9,15 +9,19 @@
                   echo "error: EGRESS_ALLOWLIST=$EGRESS_ALLOWLIST is not a file" >&2
                   exit 1
                 fi
-                @av:gawk@/bin/awk -v l="EGRESS_ALLOWLIST · $(_tilde "$EGRESS_ALLOWLIST")" '{ print l "\t" $0 }' "$EGRESS_ALLOWLIST"
+                _l="EGRESS_ALLOWLIST · $(_tilde "$EGRESS_ALLOWLIST")"
+                @av:gawk@/bin/awk -v l="${_l//\\/\\\\}" '{ print l "\t" $0 }' "$EGRESS_ALLOWLIST"
               fi
               if [ -n "${EGRESS_ALLOW:-}" ]; then
                 printf '%s\n' "${EGRESS_ALLOW//,/ }" | tr ' ' '\n' | @av:gawk@/bin/awk '{ print "EGRESS_ALLOW\t" $0 }'
               fi
             } > "$_EGRESS_RULES.src"
+            # awk -v reads escape sequences in a value, so every backslash in
+            # one is doubled: a path or text that has one keeps it.
+            _deny="${EGRESS_DENY:-}"
             @av:gawk@/bin/awk -f @av:egressRulesAwk@ \
-              -v deny="${EGRESS_DENY:-}" -v mode="$EGRESS_POLICY" -v builtin="$EGRESS_BUILTIN" -v endpoints="$_EGRESS_EP_HOSTS" \
-              -v allowout="$_EGRESS_ALLOWLIST_FILE" -v contractout="$_EGRESS_RULES" \
+              -v deny="${_deny//\\/\\\\}" -v mode="$EGRESS_POLICY" -v builtin="$EGRESS_BUILTIN" -v endpoints="${_EGRESS_EP_HOSTS//\\/\\\\}" \
+              -v allowout="${_EGRESS_ALLOWLIST_FILE//\\/\\\\}" -v contractout="${_EGRESS_RULES//\\/\\\\}" \
               -v B="$_C_B" -v D="$_C_D" -v R="$_C_R" -v G="$_C_G" -v Y="$_C_Y" -v Z="$_C_0" \
               "$_EGRESS_RULES.src"
             rm -f "$_EGRESS_RULES.src"

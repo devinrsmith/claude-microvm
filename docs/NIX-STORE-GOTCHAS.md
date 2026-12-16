@@ -216,6 +216,6 @@ neither `adm` nor `systemd-journal`, so it cannot read the unit's journal.
 ## Evaluating this flake inside the VM may fail
 
 Unrelated to the DB, but it costs the same afternoon: the microvm.nix input's store path can
-vanish from under a running VM (`does not exist`, while nix still considers it valid), and
-`builtins.getFlake "/work"` trips over the `claude-vm.sock` socket in the repo root. Evaluate on
-the host instead.
+vanish from under a running VM (`does not exist`, while nix still considers it valid). Evaluate
+on the host then. (`builtins.getFlake "/work"` used to trip over a `claude-vm.sock` in the repo
+root as well; QEMU's QMP socket is in the launch's runtime dir now, not where it was started.)

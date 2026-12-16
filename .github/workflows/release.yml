@@ -53,7 +53,8 @@ jobs:
           #    Commit subjects by `make release-tag` (scripts/changelog.sh). It covers
           #    every commit in the range, including anything pushed straight to main.
           #    The sed guard drops a trailing signature block; release tags are signed
-          #    (tag.forcesignannotated), and it must not end up in the release body.
+          #    (`git tag -s` in the Makefile's release-tag), and it must not end up in
+          #    the release body.
           git tag -l --format='%(contents:body)' "$TAG" \
             | sed '/^-----BEGIN \(PGP\|SSH\) SIGNATURE-----/,$d' > notes.md
 

@@ -13,7 +13,8 @@
 #   name     the variable; SHARE_<NAME> stands for a family of them
 #   type     enum (values), flag (0 or 1), int (min, max, orZero, unit),
 #            duration (seconds, or with s/m/h), list (comma-separated, each
-#            one of values), path, file, string, secret
+#            one of values), path, file, string, secret, profile (a
+#            built-in profile's name, or a file's path)
 #   default  what an unset or empty variable becomes, assigned by the checks
 #            (null: left unset, the launcher reads it as it is); docDefault
 #            is the README's text for it when that says more
@@ -37,12 +38,18 @@
 #   snapshotDir  true for a path that may be a directory of files that are
 #            policy (CA certificates): trusting the project file covers its
 #            files, and the launch uses the trusted copies
+#   inProfile  false for a setting that says where a launch runs, not how
+#            (the workspace, the agent home, a share, the record): a profile
+#            may not set it, since the launcher has used it by the time it
+#            reads the profile
 #   guest    true for a variable the guest reads, set through EXTRA_ENV; a
 #            config file refuses it under its own name
 #   check    "schema" (the default: the generated check is the whole check)
 #            or "launcher" (the launcher checks it by hand, being a path, a
 #            file or a format of its own; only modes are generated for it)
 #   hint     lines printed under the error, for a value refused
+#   configure  true for a setting the configure step at the pause offers
+#            (part 5): the ones a launch is usually adjusted by
 #   help     one line, for --show-config and the configure step (parts 2, 5)
 #   doc      the README's description cell
 { lib, defaultMem ? 8192, defaultVcpu ? 4, defaultCriSize ? 30720, defaultStoreSize ? 10240 }:
@@ -53,18 +60,18 @@ let
   unsealed = [ "open" "monitor" "alert" ];
 
   settings = [
-    { name = "WORK_DIR"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "WORK_DIR"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "Current directory";
       help = "The host directory mounted at /work.";
       doc = "Host directory to mount at `/work`"; }
-    { name = "AGENT_HOME"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "AGENT_HOME"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "`$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/by-name/<name>/home` under `MICROVM_NAME`";
       help = "The host directory for the agent's state, mounted at /home/agent.";
       doc = "Host directory for agent state (mounted at `/home/agent`)"; }
-    { name = "AGENT_HOME_MODE"; type = "enum"; values = [ "persistent" "ephemeral" ]; default = "persistent"; sources = "any";
+    { name = "AGENT_HOME_MODE"; configure = true; type = "enum"; values = [ "persistent" "ephemeral" ]; default = "persistent"; sources = "any";
       help = "persistent keeps one agent home per project; ephemeral starts a fresh one and removes it at the end.";
       doc = "`persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence)"; }
-    { name = "SHARE_<NAME>"; type = "path"; check = "launcher"; sources = "project-path";
+    { name = "SHARE_<NAME>"; type = "path"; inProfile = false; check = "launcher"; sources = "project-path";
       docDefault = "—";
       help = "The host directory for a share the guest declares.";
       doc = "Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares)"; }
@@ -90,34 +97,38 @@ let
       docDefault = "(none)";
       help = "A settings file seeded into the agent home before boot.";
       doc = "Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings)"; }
-    { name = "VM_MEM"; type = "int"; min = 256; unit = "MiB"; default = toString defaultMem; sources = "any";
+    { name = "VM_MEM"; configure = true; type = "int"; min = 256; unit = "MiB"; default = toString defaultMem; sources = "any";
       help = "The VM's memory, in MiB.";
       doc = "VM memory in MB"; }
-    { name = "VM_VCPU"; type = "int"; min = 1; max = 1024; default = toString defaultVcpu; sources = "any";
+    { name = "VM_VCPU"; configure = true; type = "int"; min = 1; max = 1024; default = toString defaultVcpu; sources = "any";
       help = "The VM's vCPU count.";
       doc = "VM vCPU count"; }
-    { name = "VM_TIMEOUT"; type = "duration"; default = "0"; sources = "any";
+    { name = "VM_TIMEOUT"; configure = true; type = "duration"; default = "0"; sources = "any";
       docDefault = "`0` (none)";
       help = "A wall-clock limit on the VM (seconds, or with s/m/h); 0 is none.";
       doc = "Wall-clock limit on the VM, in seconds or with an `s`/`m`/`h` suffix: then the power button, `quit` after `VM_TIMEOUT_GRACE`, and exit status 124 — see [Wall-clock limit](#wall-clock-limit)"; }
     { name = "VM_TIMEOUT_GRACE"; type = "duration"; default = "60"; sources = "any";
       help = "How long the guest gets to shut down once VM_TIMEOUT is up.";
       doc = "How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped"; }
-    { name = "LAUNCH_RECORD"; type = "path"; check = "launcher"; sources = "not-project";
+    { name = "LAUNCH_RECORD"; type = "path"; inProfile = false; check = "launcher"; sources = "not-project";
       docDefault = "(none)";
       help = "A file on the host for a JSON record of the launch.";
       doc = "File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record)"; }
-    { name = "WORKSPACE_GUARD"; type = "flag"; sources = "any";
+    { name = "WORKSPACE_GUARD"; configure = true; type = "flag"; sources = "any";
       docDefault = "(off)";
       help = "1 makes host-executed workspace config (.git/hooks, .mcp.json, …) read-only in the guest.";
       doc = "Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest"; }
-    { name = "WORKSPACE_MODE"; type = "enum"; values = [ "passthrough" "ephemeral" ]; default = "passthrough"; sources = "any";
+    { name = "WORKSPACE_MODE"; configure = true; type = "enum"; values = [ "passthrough" "ephemeral" ]; default = "passthrough"; sources = "any";
       help = "passthrough writes to the host at once; ephemeral keeps writes in the VM until poweroff.";
       doc = "`passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace)"; }
+    { name = "EPHEMERAL_IGNORE"; type = "flag"; guest = true; sources = "any";
+      docDefault = "(unset)";
+      help = "In the guest (EXTRA_ENV): start the agent although the ephemeral overlay did not mount.";
+      doc = "Set inside the guest, through `EXTRA_ENV=EPHEMERAL_IGNORE=1`: start the agent under `WORKSPACE_MODE=ephemeral` although `/work` is not the overlay, so its writes reach the host. For diagnosis; `WORKSPACE_MODE=passthrough` is the deliberate way. See [Ephemeral workspace](#ephemeral-workspace)"; }
     { name = "NO_PAUSE"; type = "flag"; sources = "any";
       docDefault = "(pause)";
       help = "1 boots without waiting for Enter on the session contract.";
-      doc = "Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits"; }
+      doc = "Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints; `c` there configures — see [Configure at the pause](#configure-at-the-pause)). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits"; }
     { name = "ENABLE_CRI"; type = "list"; values = [ "containerd" "crun" "crio" "docker" "podman" ]; sources = "any";
       docDefault = "(disabled)";
       help = "The container runtimes to start, comma-separated.";
@@ -157,9 +168,13 @@ let
       docDefault = "(system CAs only)";
       help = "A PEM file or directory of CA certificates the guest trusts.";
       doc = "Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM"; }
-    { name = "EGRESS_POLICY"; type = "enum"; values = [ "open" "monitor" "alert" "shadow" "enforce" ]; default = "open"; sources = "any";
+    { name = "EGRESS_POLICY"; configure = true; type = "enum"; values = [ "open" "monitor" "alert" "shadow" "enforce" ]; default = "open"; sources = "any";
       help = "open, monitor, alert (observe), shadow or enforce (sealed, through the proxy).";
       doc = "`open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy)"; }
+    { name = "EGRESS_SEAL_IGNORE"; type = "flag"; guest = true; sources = "any";
+      docDefault = "(unset)";
+      help = "In the guest (EXTRA_ENV): start the agent although the sealed netdev's self-test failed.";
+      doc = "Set inside the guest, through `EXTRA_ENV=EGRESS_SEAL_IGNORE=1`: start the agent under `shadow`/`enforce` although the boot-time self-test found the seal not holding, so the guest may reach the network past the proxy. For diagnosis; `EGRESS_POLICY=open` is the deliberate way. See [Egress policy](#egress-policy)"; }
     { name = "HOST_LOOPBACK"; type = "flag"; default = "0"; sources = "not-project";
       modes = { "in" = unsealed; outside = "warn"; why = "the seal leaves no direct path to the host"; };
       help = "1 lets the guest reach the host's loopback in the unsealed modes.";
@@ -178,7 +193,7 @@ let
       docDefault = "(none)";
       help = "An additional allowlist file.";
       doc = "Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce`"; }
-    { name = "EGRESS_BUILTIN"; type = "flag"; default = "1"; sources = "any";
+    { name = "EGRESS_BUILTIN"; configure = true; type = "flag"; default = "1"; sources = "any";
       modes = { "in" = observed; outside = "warn"; };
       help = "0 leaves the built-in allowlists out.";
       doc = "`0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy)"; }
@@ -187,12 +202,12 @@ let
       docDefault = "(none)";
       help = "Allowlist domains to remove, comma-separated.";
       doc = "Allowlist domains to remove for `alert`/`shadow`/`enforce`, comma-separated: drops each entry that is a listed domain or below one, after all additions. Cannot narrow a broader entry (warns instead)"; }
-    { name = "API_BUDGET_REQUESTS"; type = "int"; min = 1; maxDigits = 18; sources = "any";
+    { name = "API_BUDGET_REQUESTS"; configure = true; type = "int"; min = 1; maxDigits = 18; sources = "any";
       modes = { "in" = sealed; outside = "error"; why = "the egress proxy is what enforces it"; };
       docDefault = "(none)";
       help = "The requests the session may send to each model endpoint.";
       doc = "Requests the session may send to each model endpoint in `shadow`/`enforce`; past it the proxy refuses them (403). See [API budget](#api-budget)"; }
-    { name = "API_BUDGET_TOKENS"; type = "int"; min = 1; maxDigits = 18; sources = "any";
+    { name = "API_BUDGET_TOKENS"; configure = true; type = "int"; min = 1; maxDigits = 18; sources = "any";
       modes = { "in" = sealed; outside = "error"; why = "the egress proxy is what enforces it"; };
       docDefault = "(none)";
       help = "The tokens the session may spend on each model endpoint (Anthropic's API only).";
@@ -212,6 +227,10 @@ let
       docDefault = "(unset)";
       help = "1 keeps the raw capture after the report is written.";
       doc = "Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists"; }
+    { name = "EGRESS_PCAP_MAX"; type = "int"; min = 1; maxDigits = 7; unit = "MiB"; default = "1024"; sources = "any";
+      modes = { "in" = [ "monitor" "alert" ]; outside = "warn"; };
+      help = "The capture's cap, in MiB: past it, the capture stops and the report says so.";
+      doc = "The size, in MiB, at which the capture in `monitor`/`alert` is stopped (the VM goes on), with the report saying that traffic after it is not in it. A threshold looked at every five seconds, not a quota: the capture can pass it by what the guest sends in that time"; }
     { name = "EGRESS_PCAP_MAXLEN"; type = "int"; min = 1; maxDigits = 9; sources = "any";
       modes = { "in" = [ "monitor" "alert" ]; outside = "warn"; };
       docDefault = "`4096`";
@@ -221,6 +240,10 @@ let
       docDefault = "(none)";
       help = "Variables for the guest, comma-separated: FOO=bar, or a bare FOO for the host's.";
       doc = "Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line)."; }
+    { name = "PROFILE"; configure = true; type = "profile"; check = "launcher"; sources = "any";
+      docDefault = "(none)";
+      help = "A built-in profile (develop, audit) or a profile file: settings that fill what no other layer sets.";
+      doc = "A profile: `develop` or `audit`, built in, or the path of a profile file. Its settings fill those no other layer sets; `.agent-vm.conf` may name a built-in one only — see [Profiles](#profiles)"; }
     { name = "AGENTS_ARGS"; type = "string"; check = "launcher"; sources = "any";
       docDefault = "(none)";
       help = "Extra arguments for the agent's command, re-parsed by the shell.";
@@ -260,7 +283,7 @@ let
       in ''[[ "$_sv" =~ ^[0-9]{1,${digits}}$ ]] && ${lower}${upper}''
     else throw "settings: ${s.name}: no check for type ${s.type}";
 
-  checked = s: (s.check or "schema") == "schema" && !(lib.elem s.type [ "secret" "string" "path" "file" ]) && !(s.guest or false);
+  checked = s: (s.check or "schema") == "schema" && !(lib.elem s.type [ "secret" "string" "path" "file" "profile" ]) && !(s.guest or false);
 
   # The settings this launcher reads: skip names it does not have
   # (VM_STORE_SIZE without a disk-backed store).
@@ -332,14 +355,32 @@ let
         if s.guest or false then "guest"
         else if s.type == "secret" then "secret"
         else if s.type == "list" || (s.append or false) then "append"
-        else if lib.elem s.type [ "path" "file" ] then s.type
+        else if lib.elem s.type [ "path" "file" "profile" ] then s.type
         else "plain";
     in ''
       _CFG_NAMES=(${lib.concatMapStringsSep " " (s: s.name) all})
       declare -A _CFG_SRC=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${s.sources}") all})
       declare -A _CFG_KIND=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${kind s}") all})
       _CFG_SNAPDIRS=${q (lib.concatMapStringsSep " " (s: s.name) (lib.filter (s: s.snapshotDir or false) all))}
+      _CFG_NOPROFILE=${q (lib.concatMapStringsSep " " (s: s.name) (lib.filter (s: !(s.inProfile or true)) all))}
       _CFG_RESERVED=${q (lib.concatStringsSep " " reservedGuestKeys)}'';
+
+  # The configure step's tables (scripts/launcher/parts/configure.sh): the
+  # settings it offers, in schema order, with their help, their type, and
+  # the values to choose from for an enum, a flag or a profile.
+  ui = { skip ? [ ], profileNames ? [ ] }:
+    let
+      mine = lib.filter (s: (s.configure or false) && !(lib.elem s.name skip)) settings;
+      choices = s:
+        if s.type == "enum" then s.values
+        else if s.type == "flag" then [ "0" "1" ]
+        else if s.type == "profile" then profileNames
+        else [ ];
+    in ''
+      _UI_NAMES=(${lib.concatMapStringsSep " " (s: s.name) mine})
+      declare -A _UI_HELP=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${q s.help}") mine})
+      declare -A _UI_TYPE=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${s.type}") mine})
+      declare -A _UI_CHOICES=(${lib.concatMapStringsSep " " (s: "[${s.name}]=${q (lib.concatStringsSep " " (choices s))}") mine})'';
 
   # The guest's policy state: the launcher writes these keys into the env
   # file the guest reads, and EXTRA_ENV, written after them, would override
@@ -370,4 +411,4 @@ let
 in
 assert lib.all (s: lib.hasAttr s.sources sourceText) settings;
 assert lib.all (s: !(s ? modes) || lib.elem s.modes.outside [ "error" "warn" ]) settings;
-{ inherit settings checks config reservedGuestKeys table; }
+{ inherit settings checks config ui reservedGuestKeys table; }

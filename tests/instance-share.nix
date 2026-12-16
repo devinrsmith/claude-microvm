@@ -175,7 +175,7 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   outside=$(sed -n 's/^--socket-path=//p' $L/*.args | grep -v "^$D/" || true)
   [ "$(sed -n 's/^--socket-path=//p' $L/*.args | wc -l)" = 4 ] && [ -z "$outside" ] \
     && ok "all four daemon sockets (three virtiofsd, passt) are in the instance dir" || bad "daemon sockets outside it: $outside"
-  if grep -qF -- "-qmp unix:$D/qmp.sock," $L/qemu.sh && ! grep -qE '(^|[ :])claude-vm\.sock' $L/qemu.sh; then
+  if grep -qF -- "-qmp 'unix:$D/qmp.sock'," $L/qemu.sh && ! grep -qE '(^|[ :])claude-vm\.sock' $L/qemu.sh; then
     ok "QEMU's QMP socket is the instance dir's qmp.sock, not a relative claude-vm.sock"
   else bad "QMP socket not rewritten: $(grep -o -- '-qmp [^ ]*' $L/qemu.sh)"; fi
   [ -z "$(ls -A $TMPDIR/cwd)" ] && ok "nothing is written to the working directory" || bad "written to the working directory: $(ls -A $TMPDIR/cwd)"
@@ -268,7 +268,7 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   grep -qF "env, nix DB snapshot; removed when the launch ends" $TMPDIR/second/out \
     && ok "...and its contract lists only what its guest share holds (no CA certs)" \
     || { bad "second launch's guest-share row is wrong:"; grep -A1 'guest share' $TMPDIR/second/out >&2; }
-  q1=$(grep -o -- '-qmp unix:[^,]*' $TMPDIR/first/qemu.sh); q2=$(grep -o -- '-qmp unix:[^,]*' $TMPDIR/second/qemu.sh)
+  q1=$(grep -o -- "-qmp 'unix:[^']*" $TMPDIR/first/qemu.sh); q2=$(grep -o -- "-qmp 'unix:[^']*" $TMPDIR/second/qemu.sh)
   [ -n "$q1" ] && [ "$q1" != "$q2" ] && ok "...and its own QMP socket" || bad "concurrent launches share a QMP socket: $q1"
   gone && ok "after both exit, nothing is left" || bad "left after both: $(left)"
 
@@ -394,6 +394,18 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
   [ "$(jq -r .agentHome $TMPDIR/unnamed/instance.json)" = "$TMPDIR/data/claude-microvm/w-$HASH" ] \
     && ok "without MICROVM_NAME, the default agent home is still <basename>-<hash of the work dir>" \
     || bad "unnamed agent home: $(jq -r .agentHome $TMPDIR/unnamed/instance.json)"
+  # What is kept for a project is the user's alone (#72): left 0755 and 0644
+  # by an older launcher, tightened on the next launch; new ones made so; and
+  # the runner, which makes the disk images, under umask 077.
+  D=$TMPDIR/data/claude-microvm; H=$D/w-$HASH
+  chmod 755 $D $H; mkdir -p $H-cri; chmod 755 $H-cri; touch $H-cri/cri-storage.img; chmod 644 $H-cri/cri-storage.img
+  launch modes AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
+  m="$(stat -c "%a" $D $H $H-cri $H-cri/cri-storage.img | tr "\n" " ")"
+  [ "$(cat $TMPDIR/modes/rc)" = 0 ] && [ "$m" = "700 700 700 600 " ] \
+    && ok "the data dir, an agent home, its -cri dir and image are tightened to 700 and 600" || bad "modes after a launch: $m"
+  launch modes2 MICROVM_NAME=fresh AGENT_HOME= XDG_DATA_HOME=$TMPDIR/data
+  [ "$(stat -c %a $D/by-name/fresh/home)" = 700 ] && ok "...and a new agent home is made 700" || bad "new home: $(stat -c %a $D/by-name/fresh/home)"
+  [ "$(cat $TMPDIR/modes/umask)" = 0077 ] && ok "the runner, which makes the disk images, runs under umask 077" || bad "runner umask: $(cat $TMPDIR/modes/umask)"
   SC=$(jq -r .units.scope $NJ)
   grep -qx -- "--description=claude microvm $NID: the VM, for my-proj.v2 ($WORK_DIR)" $L/$SC.opts \
     && grep -qx -- "--description=claude microvm $NID: virtiofsd for /work, for my-proj.v2 ($WORK_DIR)" $L/$(jq -r .units.work $NJ).opts \
@@ -689,6 +701,37 @@ pkgs.runCommand "instance-share" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite 
      && [ -z "$(find $TMPDIR/longruntime -name "*.args")" ] && [ -z "$(ls -A $LONG)" ]; then
     ok "a runtime dir too long for a socket path is refused, before any daemon starts, leaving nothing"
   else bad "long runtime dir: rc $(cat $TMPDIR/longruntime/rc), left $(ls -A $LONG)"; cat $TMPDIR/longruntime/out >&2; fi
+
+  # --- paths and keys into QEMU's command line and the env file (#72) -------
+  # sed's own characters in a path reach QEMU as they are: the CRI image under
+  # an agent home with &, | and \, the sockets under such a runtime dir.
+  H="$TMPDIR/a&b|c\\d"; RT2="$TMPDIR/r&t|u"; mkdir -p "$H" "$RT2"
+  launch sedchars AGENT_HOME="$H" XDG_RUNTIME_DIR="$RT2" ENABLE_CRI=docker
+  L=$TMPDIR/sedchars
+  if [ "$(cat $L/rc)" = 0 ] && grep -qF "file=$H-cri/cri-storage.img," $L/qemu.sh \
+     && grep -qF -- "-qmp 'unix:$RT2/claude-microvm/vms/" $L/qemu.sh \
+     && grep -qF -- "path=$RT2/claude-microvm/vms/" $L/qemu.sh; then
+    ok "a path with &, | or \\ reaches QEMU's command line as it is, quoted where microvm.nix left it bare"
+  else bad "sed characters: rc $(cat $L/rc)"; grep -o -- "file=[^,]*cri-storage.img" $L/qemu.sh >&2; cat $L/out >&2; fi
+  # What QEMU cannot take is refused before anything starts.
+  H2="$TMPDIR/a,b"; mkdir -p "$H2"
+  launch comma AGENT_HOME="$H2"
+  if [ "$(cat $TMPDIR/comma/rc)" != 0 ] && grep -qF "AGENT_HOME=$H2 holds a ', a comma or a newline" $TMPDIR/comma/out \
+     && [ -z "$(find $TMPDIR/comma -name '*.args')" ]; then
+    ok "an agent home with a comma is refused before any daemon"
+  else bad "comma in the agent home: rc $(cat $TMPDIR/comma/rc)"; cat $TMPDIR/comma/out >&2; fi
+  RT3="$TMPDIR/r't"; mkdir -p "$RT3"
+  launch quote XDG_RUNTIME_DIR="$RT3"
+  if [ "$(cat $TMPDIR/quote/rc)" != 0 ] && grep -qF "holds a ', a comma or a newline" $TMPDIR/quote/out \
+     && [ -z "$(find $TMPDIR/quote -name '*.args')" ]; then
+    ok "a runtime dir with a quote is refused before any daemon"
+  else bad "quote in the runtime dir: rc $(cat $TMPDIR/quote/rc)"; cat $TMPDIR/quote/out >&2; fi
+  # An API key is data in the env file the guest sources, whatever it holds.
+  KEY='sk-$(touch "'"$TMPDIR"'/pwned") "x"; y'
+  launch key ANTHROPIC_API_KEY="$KEY"
+  got="$(env -i ${pkgs.bash}/bin/bash -c 'set -a; source "$1"; printf %s "$ANTHROPIC_API_KEY"' _ $TMPDIR/key/boot/env)"
+  if [ "$got" = "$KEY" ] && [ ! -e "$TMPDIR/pwned" ]; then ok "an API key is written as data: sourced, it is the key, and runs nothing"
+  else bad "the key, sourced: [$got], pwned: $([ -e $TMPDIR/pwned ] && echo yes || echo no)"; grep ANTHROPIC $TMPDIR/key/boot/env >&2; fi
 
   [ "$fail" -eq 0 ] || exit 1
   touch $out

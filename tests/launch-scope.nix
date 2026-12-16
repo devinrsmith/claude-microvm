@@ -55,7 +55,7 @@ let
   # SIGTERM takes the QMP listener with it, as QEMU's own socket goes with it.
   fakeQemu = pkgs.writeShellScript "fake-qemu" ''
     echo $$ > "$FAKE_QEMU_PID"
-    qmp=$(grep -o -- '-qmp unix:[^,]*' "$1" | head -1); qmp="''${qmp#-qmp unix:}"
+    qmp=$(grep -o -- "-qmp 'unix:[^']*" "$1" | head -1); qmp="''${qmp#"-qmp 'unix:"}"
     ${pkgs.socat}/bin/socat UNIX-LISTEN:"$qmp",fork EXEC:${qmpResponder} &
     listener=$!
     trap 'kill $listener 2>/dev/null; exit 143' TERM

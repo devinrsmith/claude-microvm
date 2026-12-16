@@ -448,9 +448,64 @@ in
       # shells starting at the same instant — as the console and tty1 logins
       # did before modules/console.nix — both pass the check on the first boot
       # after a new block is introduced, before either appends, seeding it
-      # twice. Serialise the whole region.
-      exec 9>"''${XDG_RUNTIME_DIR:-/tmp}/claude-vm-seed.lock" 2>/dev/null && flock 9
+      # twice. Serialise the whole region. (The braces keep 2>/dev/null to
+      # the open: on an exec with no command it would stay, and the login
+      # shell and the agent it starts would have no stderr.)
+      { exec 9>"''${XDG_RUNTIME_DIR:-/tmp}/claude-vm-seed.lock"; } 2>/dev/null && flock 9
+      # That lock is this VM's alone, and the agent home may be another's at
+      # the same time (two launches on one project): flock does not reach
+      # across virtiofs, whose clients each keep their own. A directory on
+      # the share does, since the host renames and removes it, so it is the
+      # lock between VMs.
+      #
+      # A held lock is never empty. A shell builds its own under a name of
+      # its own, with an owner.<token> file in it, and renames it into
+      # place; a rename cannot replace a directory that has anything in
+      # it. Giving it back removes that shell's owner file and then the
+      # directory, and rmdir is the compare-and-delete: if the lock was
+      # taken over and is someone else's now, the file is not there and
+      # the directory is not empty, so both do nothing.
+      #
+      # One left by a VM that died while seeding (it takes seconds) is taken
+      # over once its owner file is a minute old, by that file's name: what
+      # is removed is the one found stale, never a lock made since. A VM
+      # paused for over a minute mid-seed can't be told from a dead one
+      # across the share; at worst it appends a note the other did too.
+      #
+      # A shell that has not got the lock after ninety seconds, which covers
+      # a takeover, seeds nothing: the next login does.
+      _seed_lock="$HOME/.microvm-seed.lock" _seed_held=""
+      _seed_tok="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM")"
+      _seed_new="$_seed_lock.$_seed_tok"
+      _seed_old () { [ -n "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }
+      # What a shell killed while it waited left: older than any wait.
+      find "$HOME" -maxdepth 1 -name '.microvm-seed.lock.*' -mmin +10 -exec rm -rf -- {} + 2>/dev/null
+      mkdir -p -- "$_seed_new" 2>/dev/null
+      _seed_end=$((SECONDS + 90))
+      while [ "$SECONDS" -lt "$_seed_end" ]; do
+        # The owner file's age is the lock's: touched as it is taken.
+        if touch -- "$_seed_new/owner.$_seed_tok" 2>/dev/null \
+           && mv -fT -- "$_seed_new" "$_seed_lock" 2>/dev/null; then
+          _seed_held=1; break
+        fi
+        _seed_seen=""
+        for _seed_f in "$_seed_lock"/owner.*; do [ -e "$_seed_f" ] && _seed_seen="$_seed_f"; break; done
+        if [ -n "$_seed_seen" ]; then
+          if _seed_old "$_seed_seen"; then
+            rm -f -- "$_seed_seen"; rmdir -- "$_seed_lock" 2>/dev/null || true
+          fi
+        elif _seed_old "$_seed_lock"; then
+          # Empty: an older guest's lock, or a release cut short.
+          rmdir -- "$_seed_lock" 2>/dev/null || true
+        fi
+        sleep 0.1
+      done
+      if [ -z "$_seed_held" ]; then
+        rm -rf -- "$_seed_new"
+        echo "microvm: the agent home's seed lock ($_seed_lock) was not free within 90 s; its notes are seeded at the next login" >&2
+      fi
 
+      if [ -n "$_seed_held" ]; then
       ${cfg.shellInit}
 
       # The notes below need ~/.claude to exist, which the agent's shellInit
@@ -508,6 +563,13 @@ config snippet may too.
 COPYEOF
       fi
 
+      fi
+
+      if [ -n "$_seed_held" ]; then
+        rm -f -- "$_seed_lock/owner.$_seed_tok"; rmdir -- "$_seed_lock" 2>/dev/null || true
+      fi
+      unset -f _seed_old
+      unset _seed_lock _seed_held _seed_end _seed_tok _seed_new _seed_seen _seed_f
       exec 9>&-
 
       cd /work 2>/dev/null || true
