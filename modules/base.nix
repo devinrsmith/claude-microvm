@@ -186,8 +186,9 @@ in
       description = ''
         Guest mount point of the per-launch, read-only instance share: `env`
         (what the launcher passes the guest), `ca-certs/` (EXTRA_CA_CERTS),
-        `nix-db.sqlite` (the host's nix DB snapshot) and `context/`
-        (MICROVM_CONTEXT; see `contextDir`).
+        `nix-db.sqlite` (the host's nix DB snapshot), `gitconfig`
+        (EGRESS_ENDPOINTS with git: true) and `context/` (MICROVM_CONTEXT; see
+        `contextDir`).
       '';
     };
     mountUnit = lib.mkOption {
@@ -448,9 +449,64 @@ in
       # shells starting at the same instant — as the console and tty1 logins
       # did before modules/console.nix — both pass the check on the first boot
       # after a new block is introduced, before either appends, seeding it
-      # twice. Serialise the whole region.
-      exec 9>"''${XDG_RUNTIME_DIR:-/tmp}/claude-vm-seed.lock" 2>/dev/null && flock 9
+      # twice. Serialise the whole region. (The braces keep 2>/dev/null to
+      # the open: on an exec with no command it would stay, and the login
+      # shell and the agent it starts would have no stderr.)
+      { exec 9>"''${XDG_RUNTIME_DIR:-/tmp}/claude-vm-seed.lock"; } 2>/dev/null && flock 9
+      # That lock is this VM's alone, and the agent home may be another's at
+      # the same time (two launches on one project): flock does not reach
+      # across virtiofs, whose clients each keep their own. A directory on
+      # the share does, since the host renames and removes it, so it is the
+      # lock between VMs.
+      #
+      # A held lock is never empty. A shell builds its own under a name of
+      # its own, with an owner.<token> file in it, and renames it into
+      # place; a rename cannot replace a directory that has anything in
+      # it. Giving it back removes that shell's owner file and then the
+      # directory, and rmdir is the compare-and-delete: if the lock was
+      # taken over and is someone else's now, the file is not there and
+      # the directory is not empty, so both do nothing.
+      #
+      # One left by a VM that died while seeding (it takes seconds) is taken
+      # over once its owner file is a minute old, by that file's name: what
+      # is removed is the one found stale, never a lock made since. A VM
+      # paused for over a minute mid-seed can't be told from a dead one
+      # across the share; at worst it appends a note the other did too.
+      #
+      # A shell that has not got the lock after ninety seconds, which covers
+      # a takeover, seeds nothing: the next login does.
+      _seed_lock="$HOME/.microvm-seed.lock" _seed_held=""
+      _seed_tok="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM-$RANDOM")"
+      _seed_new="$_seed_lock.$_seed_tok"
+      _seed_old () { [ -n "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }
+      # What a shell killed while it waited left: older than any wait.
+      find "$HOME" -maxdepth 1 -name '.microvm-seed.lock.*' -mmin +10 -exec rm -rf -- {} + 2>/dev/null
+      mkdir -p -- "$_seed_new" 2>/dev/null
+      _seed_end=$((SECONDS + 90))
+      while [ "$SECONDS" -lt "$_seed_end" ]; do
+        # The owner file's age is the lock's: touched as it is taken.
+        if touch -- "$_seed_new/owner.$_seed_tok" 2>/dev/null \
+           && mv -fT -- "$_seed_new" "$_seed_lock" 2>/dev/null; then
+          _seed_held=1; break
+        fi
+        _seed_seen=""
+        for _seed_f in "$_seed_lock"/owner.*; do [ -e "$_seed_f" ] && _seed_seen="$_seed_f"; break; done
+        if [ -n "$_seed_seen" ]; then
+          if _seed_old "$_seed_seen"; then
+            rm -f -- "$_seed_seen"; rmdir -- "$_seed_lock" 2>/dev/null || true
+          fi
+        elif _seed_old "$_seed_lock"; then
+          # Empty: an older guest's lock, or a release cut short.
+          rmdir -- "$_seed_lock" 2>/dev/null || true
+        fi
+        sleep 0.1
+      done
+      if [ -z "$_seed_held" ]; then
+        rm -rf -- "$_seed_new"
+        echo "microvm: the agent home's seed lock ($_seed_lock) was not free within 90 s; its notes are seeded at the next login" >&2
+      fi
 
+      if [ -n "$_seed_held" ]; then
       ${cfg.shellInit}
 
       # The notes below need ~/.claude to exist, which the agent's shellInit
@@ -508,6 +564,13 @@ config snippet may too.
 COPYEOF
       fi
 
+      fi
+
+      if [ -n "$_seed_held" ]; then
+        rm -f -- "$_seed_lock/owner.$_seed_tok"; rmdir -- "$_seed_lock" 2>/dev/null || true
+      fi
+      unset -f _seed_old
+      unset _seed_lock _seed_held _seed_end _seed_tok _seed_new _seed_seen _seed_f
       exec 9>&-
 
       # `set -a` so these are exported, not just set as shell variables: the
@@ -536,18 +599,6 @@ COPYEOF
         fi
       else
         cd /work 2>/dev/null || true
-      fi
-      if [ "''${DIRENV_ALLOW:-0}" = "1" ]; then
-        if [ -f ~/.microvm-devshell ] && [ -s ~/.microvm-devshell ]; then
-          echo "loading dev environment..."
-          _ORIG_PATH="$PATH"
-          source ~/.microvm-devshell 2>/dev/null || true
-          export PATH="$PATH:$_ORIG_PATH"
-          unset _ORIG_PATH
-        else
-          echo "warning: dev shell cache not found — ensure DIRENV_ALLOW=1 is set on host"
-          [ -f ~/.microvm-devshell.err ] && cat ~/.microvm-devshell.err
-        fi
       fi
       # The agent runs once per VM, from the console's login shell, and
       # nothing else starts it: any interactive bash in the guest reads this
@@ -579,6 +630,18 @@ COPYEOF
           echo "refusing to start ${cfg.name}. Launch with EGRESS_POLICY=open to run"
           echo "unrestricted on purpose, or EXTRA_ENV=EGRESS_SEAL_IGNORE=1 to override,"
           echo "and report this as a bug."
+          _microvm_refused=1
+        fi
+        # The unsealed modes keep the host's loopback out of the guest's reach
+        # (passt, --no-map-gw); the launcher's canary there must not answer
+        # (microvm-policy's host-loopback-probe). If it did, the session would
+        # reach every service on the host's loopback while the contract says
+        # it cannot: the same silent downgrade, refused the same way.
+        if [ -f /run/host-loopback-probe-failed ] && [ "''${HOST_LOOPBACK_PROBE_IGNORE:-0}" != "1" ]; then
+          cat /run/host-loopback-probe-failed
+          echo "refusing to start ${cfg.name}. Launch with HOST_LOOPBACK=1 to let the guest"
+          echo "reach the host's loopback on purpose, or EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1"
+          echo "to override, and report this as a bug."
           _microvm_refused=1
         fi
         if [ -n "$_microvm_refused" ]; then
@@ -661,6 +724,33 @@ COPYEOF
         mv "$COMBINED" "$SYSTEM_BUNDLE"
         chmod 0444 "$SYSTEM_BUNDLE"
         echo "microvm-ca-certs: injected $(echo "$CERTS" | wc -l) custom certificate file(s)"
+      '';
+    };
+
+    # EGRESS_ENDPOINTS with git: true: the launcher puts a gitconfig on the
+    # instance share whose url.<proxy>/<name>/.insteadOf sends the forge's
+    # https, ssh:// and scp-like URLs through the proxy's endpoint. Copied to
+    # /run, world-readable, rather than included from the share: the share is
+    # the agent's alone, and git dies on an include it may not read, so every
+    # other user's git would. A launch without one leaves the include pointing
+    # at nothing, which git ignores.
+    programs.git = {
+      enable = true;
+      config.include.path = "/run/microvm-gitconfig";
+    };
+    systemd.services.microvm-endpoints-git = {
+      description = "Install the git config for EGRESS_ENDPOINTS";
+      after = [ instance.mountUnit ];
+      before = [ "systemd-user-sessions.service" ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        if [ -f ${instance.dir}/gitconfig ]; then
+          install -m 0444 ${instance.dir}/gitconfig /run/microvm-gitconfig
+        fi
       '';
     };
 

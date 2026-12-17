@@ -1,7 +1,7 @@
 # Test for REGISTRY_MIRRORS, in its three places:
 #
-#   - the launcher (flake.nix) refuses a malformed value before it touches the
-#     host;
+#   - the launcher (scripts/launcher/) refuses a malformed value before it
+#     touches the host;
 #   - scripts/registry-mirrors.sh, run here against a scratch root exactly as
 #     cri-registry-mirrors runs it against / at boot, writes each runtime's
 #     config — and nothing when unset, when sealed, or for an entry that would

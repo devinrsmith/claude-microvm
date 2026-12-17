@@ -79,14 +79,16 @@ CRIEOF
     # `docker info` reports `Backing Filesystem: fuse`. A dedicated ext4 volume
     # gives the guest a genuine root-capable fs (Backing Filesystem: extfs).
     # The sparse image is created on the host and persists in agent home; the
-    # runner script (flake.nix) rewrites the `cri-storage.img` path accordingly.
+    # launcher (scripts/launcher/60-qemu.sh) rewrites the `cri-storage.img`
+    # path accordingly.
     microvm.volumes = [
       {
         image = "cri-storage.img";
         label = "cri-storage";
         mountPoint = "/var/lib/containers";
         # Sparse: a cap, not an allocation. The runner rewrites the generated
-        # `truncate -s <size>M` when CRI_STORAGE_SIZE is set (see flake.nix).
+        # `truncate -s <size>M` when CRI_STORAGE_SIZE is set
+        # (see scripts/launcher/60-qemu.sh).
         size = cfg.storageSize;
         fsType = "ext4";
       }

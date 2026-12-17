@@ -38,7 +38,9 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
 
   # --- a sealed launch ----------------------------------------------------------------
   HOLD=$TMPDIR/release
-  launch sealed LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_DENY=example.org \
+  mkdir -p $TMPDIR/rctx/sub; printf abcd > $TMPDIR/rctx/a.txt; printf xyz > $TMPDIR/rctx/sub/b.txt
+  printf q > "$TMPDIR/rctx/$(printf 'c\nd')"   # one file, though its name has a newline
+  launch sealed MICROVM_CONTEXT=$TMPDIR/rctx LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_DENY=example.org \
     AGENT_HOME_MODE=ephemeral WORKSPACE_MODE=ephemeral WORKSPACE_GUARD=1 VM_TIMEOUT=1h VM_MEM=6144 \
     ANTHROPIC_API_KEY=sk-secret-value EXTRA_ENV=FOO=bar-secret,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 HOLD=$HOLD &
   for _ in $(seq 1 300); do [ -e $TMPDIR/sealed/started ] && break; sleep 0.1; done
@@ -51,6 +53,9 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
       && [ "$(jq -r .resources.memMiB $B)" = 6144 ] \
       && ok "it records the workspace, agent home, timeout and resources the launch ran with" \
       || bad "workspace/home/timeout/resources: $(jq -c '{workspace, agentHome, timeout, resources}' $B)"
+    [ "$(jq -c .context $B)" = "{\"path\":\"$TMPDIR/rctx\",\"files\":3,\"bytes\":8}" ] \
+      && ok "it records the context: its host path, and the files and bytes of the copy" \
+      || bad "context in the record: $(jq -c .context $B)"
     E=$(jq -c .egress $B)
     if [ "$(jq -r .egress.policy $B)" = enforce ] && [ "$(jq -r .egress.builtinAllowlists $B)" = false ] \
        && [ "$(jq -c .egress.deny $B)" = '["example.org"]' ] \
@@ -68,7 +73,7 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   deny_line='{"time":"t","level":"INFO","msg":"decision","kind":"connect","host":"evil.example.com","port":443,"path":"","decision":"deny","mode":"enforce"}'
   printf '%s\n' "$deny_line" >> "$(jq -r .egress.auditLog $R)"
   touch $HOLD; wait
-  if [ "$(cat $TMPDIR/sealed/rc)" = 0 ] && [ "$(jq -c '.ended | [.exitStatus, .timedOut, (.egressDecisions | type)]' $R)" = '[0,false,"object"]' ]; then
+  if [ "$(cat $TMPDIR/sealed/rc)" = 0 ] && [ "$(jq -c '.ended | [.exitStatus, .timedOut, .egressDecisions.complete]' $R)" = '[0,false,true]' ]; then
     ok "at exit ended has the exit status, timedOut false, and the egress decision counts"
   else bad "ended: $(jq -c .ended $R 2>/dev/null), rc $(cat $TMPDIR/sealed/rc)"; cat $TMPDIR/sealed/out >&2; fi
   if [ "$(jq -r .ended.egressVerdict.outcome $R)" = not-clean ] \
@@ -77,6 +82,18 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
      && grep -q '^egress verdict: NOT CLEAN' $TMPDIR/sealed/out && [ "$(cat $TMPDIR/sealed/rc)" = 0 ]; then
     ok "a sealed run with other egress is judged not clean, the decision named, the exit status untouched"
   else bad "verdict: $(jq -c .ended.egressVerdict $R 2>/dev/null)"; grep -i verdict $TMPDIR/sealed/out >&2; fi
+
+  # --- EGRESS_ENDPOINTS: the user endpoints beside the built-in one, names only ----------
+  printf '%s\n' '[{"name": "forge", "upstream": "https://forgejo.example", "credential": {"env": "FORGE_TOKEN"},' \
+    '  "auth": {"scheme": "basic", "user": "agent-bot"}, "rules": ["GET /team/app.git/info/refs"], "git": true}]' > $TMPDIR/eps.json
+  launch endpoints LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 EGRESS_ENDPOINTS=$TMPDIR/eps.json FORGE_TOKEN=forge-secret-value
+  if [ "$(jq -c '.egress.endpoints | map({name, prefix, upstream, allowedPaths, tunnel, builtin, credential, git})' $R)" = \
+       '[{"name":"anthropic","prefix":"/anthropic","upstream":"https://api.anthropic.com","allowedPaths":["/v1/messages$","/v1/messages/count_tokens$"],"tunnel":"closed","builtin":true,"credential":null,"git":null},{"name":"forge","prefix":"/forge","upstream":"https://forgejo.example","allowedPaths":["GET /team/app.git/info/refs"],"tunnel":"closed","builtin":false,"credential":{"env":"FORGE_TOKEN"},"git":true}]' ] \
+     && ! grep -q forge-secret-value $R; then
+    ok "the record lists EGRESS_ENDPOINTS' endpoints after the built-in one: rules, tunnel, the credential's name and no value"
+  else bad "endpoints in the record (rc $(cat $TMPDIR/endpoints/rc)): $(jq -c .egress.endpoints $R 2>/dev/null)"; cat $TMPDIR/endpoints/out >&2; fi
+
+  [ "$(jq -c .context $R)" = null ] && ok "a launch without MICROVM_CONTEXT records context null" || bad "context without one: $(jq -c .context $R)"
 
   # --- the verdict: clean, unreadable, and none without a record --------------------------
   launch clean LAUNCH_RECORD=$R EGRESS_POLICY=enforce EGRESS_BUILTIN=0 HOLD=$TMPDIR/release
@@ -133,12 +150,16 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   done
   [ "$codes" = " 502 403 403" ] && ok "the budget reaches the proxy: a request that may have gone upstream spends it, the next and a batch are refused (403)" \
     || bad "budget statuses:$codes"
+  # The audit log reached its cap: the counts are what it holds, and say so.
+  printf '%s\n' '{"time":"t","level":"WARN","msg":"audit_log_capped","maxBytes":67108864}' >> "$(jq -r .egress.auditLog $R)"
   touch $TMPDIR/budget-release; wait $!
   kill $upstream_proxy; wait $upstream_proxy || true
   [ "$(cat $TMPDIR/budget/rc)" = 0 ] \
     && [ "$(jq -c '.ended.apiUsage | map([.prefix, .requests, .refused, .exhausted, .unknownUsage, (.tokens | add), .budget])' $R)" = '[["/anthropic",1,1,true,0,0,{"maxRequests":1,"maxTokens":5000}]]' ] \
     && [ "$(jq -r .ended.egressDecisions.overBudget $R)" = 1 ] \
-    && ok "at exit the record has what was spent, and the refusal counted" \
+    && [ "$(jq -c '.ended.egressDecisions | [.complete, .unlogged]' $R)" = '[false,0]' ] \
+    && grep -q "the audit log reached its cap" $TMPDIR/budget/out \
+    && ok "at exit the record has what was spent, and the refusal counted; a capped log's counts are marked incomplete" \
     || bad "budget at exit: rc $(cat $TMPDIR/budget/rc), $(jq -c '.ended | {apiUsage, egressDecisions}' $R)"
   grep -q '^api /anthropic: 1 requests, 0 tokens, 1 refused — budget spent$' $TMPDIR/budget/out \
     && grep -q '1 request(s) refused under the API budget' $TMPDIR/budget/out \
@@ -225,7 +246,9 @@ pkgs.runCommand "launch-record" { nativeBuildInputs = [ pkgs.socat pkgs.sqlite p
   refused no-parent "is not a directory" LAUNCH_RECORD=$TMPDIR/nowhere/run.json
   refused budget-nan "API_BUDGET_TOKENS must be a positive integer" EGRESS_POLICY=enforce API_BUDGET_TOKENS=lots
   refused budget-zero "API_BUDGET_REQUESTS must be a positive integer" EGRESS_POLICY=enforce API_BUDGET_REQUESTS=0
-  refused budget-unsealed "need EGRESS_POLICY=shadow|enforce" EGRESS_POLICY=monitor API_BUDGET_REQUESTS=10
+  refused budget-unsealed "API_BUDGET_REQUESTS needs EGRESS_POLICY=shadow|enforce" EGRESS_POLICY=monitor API_BUDGET_REQUESTS=10
+  refused direnv-allow "DIRENV_ALLOW and DIRENV_REEVAL were removed" DIRENV_ALLOW=1
+  refused direnv-reeval "DIRENV_ALLOW and DIRENV_REEVAL were removed" DIRENV_REEVAL=1
 
   [ "$fail" -eq 0 ] || exit 1
   touch $out

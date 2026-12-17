@@ -2,7 +2,8 @@
 let
   console = config.claude-vm.console;
 
-  # The launcher's side of this is in flake.nix, "The terminal's size".
+  # The launcher's side of this is in scripts/launcher/80-run.sh, "The
+  # terminal's size".
   winsizePort = "org.agentvm.winsize";
   applySize = pkgs.writeShellScript "console-size" ''
     set -u

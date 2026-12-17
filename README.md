@@ -1,4 +1,4 @@
-# claude-vm
+# agent-vm
 
 Run AI coding agents in isolated NixOS microVMs via [microvm.nix](https://github.com/microvm-nix/microvm.nix) (QEMU+KVM). Your project directory is mounted read-write at `/work` inside the guest via virtiofs — no root required.
 
@@ -14,7 +14,6 @@ The agent starts automatically on boot. Exiting the agent shuts down the VM.
 - **Per-project state that persists.** Sessions, credentials and settings live in a host directory that survives relaunches. Each agent gets its own; several VMs can run against the same project, or different ones in parallel.
 - **Four agents from one set of modules.** Claude Code, Gemini CLI, Codex CLI and Pi — see [Flavors](#flavors).
 - **Container runtimes on demand.** Docker, containerd, CRI-O and Podman, activated per launch with `ENABLE_CRI` and backed by a real disk rather than the share.
-- **Your dev shell inside the guest.** A project's `flake.nix` or devenv shell is evaluated once on the host, cached, and sourced at boot — no Nix evaluation in the VM.
 - **Little left behind.** The writable Nix store is a per-run sparse disk removed on exit; [Leaving nothing on the host](#leaving-nothing-on-the-host) inventories everything else and how to avoid it.
 
 ## Flavors
@@ -76,9 +75,6 @@ WORK_DIR=/path/to/project make claude.run
 # Run multiple VMs on the same project (each gets a random instance ID)
 make claude.run   # terminal 1
 make claude.run   # terminal 2
-
-# Load WORK_DIR's dev shell (flake.nix or devenv) into the agent's PATH
-DIRENV_ALLOW=1 make claude.run
 
 # Use a custom directory for agent home
 AGENT_HOME=~/.claude-vm make claude.run
@@ -147,7 +143,7 @@ Add as a dependency in another project's `flake.nix`:
 
 Then `nix develop` gives you `microvm-run` in the shell.
 
-### Building on claude-microvm
+### Building on agent-vm
 
 A flake that needs a different guest — extra packages, its own NixOS
 settings — builds it from a flavor rather than forking this repo:
@@ -179,9 +175,11 @@ settings — builds it from a flavor rather than forking this repo:
 | `lib.flavors` | The flavor names. |
 
 `modules` come after everything this flake sets, so they can extend or
-override any of it; the options meant for that are `claude-vm.*`
-(`modules/base.nix`, `modules/cri.nix`) and `microvmPolicy.*`
-(microvm-policy). The launcher takes its memory, vCPU and disk defaults from
+override any of it; the options meant for that are `claude-vm.*` —
+`agent`, `store`, `shares` and `instance` (`modules/base.nix`), `cri`
+(`modules/cri.nix`), `console` (`modules/console.nix`) and `hardening`, the
+guest's kernel-module blocklist (`modules/hardening.nix`) — and
+`microvmPolicy.*` (microvm-policy). The launcher takes its memory, vCPU and disk defaults from
 the guest, so setting them there sets both. The agent name
 (`claude-vm.agent.name`) must stay the flavor's: the launcher and the guest's
 shares are wired by it, and `mkRunner` refuses a guest that renamed it.
@@ -374,11 +372,15 @@ Two cases call for something other than the default:
 
 ### Home directory persistence
 
-Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/by-name/<name>/home` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
+Agent state (sessions, credentials, settings) is stored in `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>` (defaulting to `~/.local/share/<agent>-microvm/<basename>-<hash>`), where `<agent>` is the flavor name, `<basename>` is the first 12 chars of the project directory name, and `<hash>` is derived from the `WORK_DIR` path. Each agent has its own isolated home directory. All instances of the same agent on the same project share this directory automatically. Two running at once share it live: what the agent keeps there (sign-ins, sessions, settings) is read and written by both. What the launcher itself seeds into it takes turns between them: `AGENT_SETTINGS` under a lock on the host, and the notes appended to `~/.claude/CLAUDE.md` under `~/.microvm-seed.lock` on the share, so each is written once. A launch given a [`MICROVM_NAME`](#naming-a-launch) uses `<agent>-microvm/by-name/<name>/home` instead — no hash — so launches that share a name share a home, whatever their project. To use a different directory, set `AGENT_HOME` explicitly:
 
 ```sh
 AGENT_HOME=~/.my-agent-home make claude.run
 ```
+
+All of this is yours alone: the `<agent>-microvm` directory, each agent home the launcher makes, and the `-cri`, `-store` and `-egress` directories next to a home are `700`, and the disk images in them `600`. A launch tightens any of these that an older launcher left readable to others, and stops if it can't (one of them belongs to someone else). An `AGENT_HOME` you name keeps the mode it has, so make it `700` yourself if others can log in to the machine.
+
+The disk images and the VM's sockets go into QEMU's command line, which cannot take a `'`, a comma or a newline in a path: a launch whose `AGENT_HOME`, `XDG_DATA_HOME` or `XDG_RUNTIME_DIR` has one is refused before anything starts. Any other character is fine.
 
 This mounts the host directory at `/home/agent` inside the guest via a second virtiofs share with the same unprivileged UID/GID mapping.
 
@@ -400,10 +402,8 @@ project's usual `<basename>-<hash>-egress`, the record of what each launch did.
 A launcher killed outright leaves its directory behind; the next ephemeral
 launch of the same flavor removes every one whose launch is no longer running.
 
-It cannot be combined with `AGENT_HOME` (the launch picks the directory), nor
-with `DIRENV_ALLOW=1`: the dev shell's guard against evaluating Nix files a
-guest rewrote remembers its last evaluation in agent home, and a fresh one
-would let every evaluation through unprompted. It also refuses a `WORK_DIR` that
+It cannot be combined with `AGENT_HOME` (the launch picks the directory). It
+also refuses a `WORK_DIR` that
 contains its own state (`$XDG_DATA_HOME/<agent>-microvm`, or `AGENT_HOME`'s
 parent), such as `WORK_DIR=$HOME` or `/`, and one that lies inside
 `$XDG_DATA_HOME/<agent>-microvm` (its `.ephemeral` directory, a launch's home):
@@ -439,6 +439,7 @@ project and writable from each guest:
 | `/run/microvm/env` | the values the launcher passes in — API keys, `EXTRA_ENV`, `ENABLE_CRI`, the egress settings — sourced by the agent's shell and read as data by the guest's services |
 | `/run/microvm/ca-certs/` | `EXTRA_CA_CERTS` |
 | `/run/microvm/nix-db.sqlite` | the snapshot of the host's Nix database the guest imports at boot |
+| `/run/microvm/gitconfig` | `EGRESS_ENDPOINTS` with `git: true`: the URL rewrites, installed to `/run/microvm-gitconfig`, which `/etc/gitconfig` includes |
 | `/run/microvm/context/` | `MICROVM_CONTEXT`, when given: data for this launch alone — see [Per-launch context](#per-launch-context) |
 
 Its virtiofsd runs with `--readonly`, so nothing in the guest — root included —
@@ -474,13 +475,15 @@ jq . "$XDG_RUNTIME_DIR"/claude-microvm/vms/*/instance.json
 #  "egressPolicy":"open","context":null,"startDir":null,"namespace":null,
 #  "sockets":{"qmp":…,"work":…,"agentHome":…,"guest":…},
 #  "slice":"claude_microvm.slice",
-#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null}}
+#  "units":{"scope":…,"work":…,"agentHome":…,"guest":…,"egress":null,
+#           "net":…,"loopbackCanary":…}}
 ```
 
 `units` are the `systemctl --user` units the launch runs (see
 [Launch scope](#launch-scope)); `egress` is set only under
-`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host, and
-`scope` is null if the launch could not have one.
+`EGRESS_POLICY=alert|shadow|enforce`, which run something on the host,
+`net` (passt) only under `open|monitor|alert`, and `loopbackCanary` only there
+without `HOST_LOOPBACK=1`; `scope` is null if the launch could not have one.
 
 The QMP socket gives full control of the VM, e.g.
 `echo '{"execute":"qmp_capabilities"}{"execute":"query-status"}' | socat - UNIX-CONNECT:<qmp.sock>`.
@@ -581,15 +584,19 @@ It is written just before the VM boots and completed when the launch ends:
 | `id`, `flavor`, `booted` | the launch ID, the flavor, when the VM started |
 | `workspace` | `dir`, `mode` (`passthrough`/`ephemeral`), `guard` |
 | `agentHome` | `dir`, `mode` (`persistent`/`ephemeral`) |
+| `context` | the [`MICROVM_CONTEXT`](#per-launch-context) given: `path` (on the host), and `files` and `bytes` of the copy the guest reads; `null` without one |
 | `shares`, `timeout`, `resources` | as in `instance.json`; memory and vCPUs as passed |
-| `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the model `endpoints` the proxy serves, with their path grants and `usage` (the token parser, or null) (sealed modes); `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
-| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost` (`DIRENV_ALLOW=1`) |
-| `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget` counts from the audit log; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
+| `egress` | `policy`, `builtinAllowlists`, `deny`; the session `allowlist` (`file`, `sha256`) and `auditLog` (null when `open`/`monitor` have none); the `endpoints` the proxy serves (sealed modes): the model endpoints (`builtin: true`) with their path grants and `usage` (the token parser, or null), then those of `EGRESS_ENDPOINTS` with their rules as `allowedPaths`, `credential` (the variable's name or the key file, never a value), `tunnel` and `git`; `usageFile`, and `apiBudget` (`maxRequests`, `maxTokens`; null without `API_BUDGET_*`) |
+| `env` | the names — never the values — of the API keys and `EXTRA_ENV` passed in, and `devShellFromHost`, always `false` since the launcher stopped evaluating dev shells on the host, kept so that readers of the record go on working |
+| `config` | where the settings came from ([Configuration](#configuration)): `userFile` (its path, or `null`), `projectFile` (`{path, sha256}` of what was trusted, or `null`), `profile` (a built-in profile's name, a profile file's path, or `null`), and `origins`, each setting that is not a default with its origin: `environment`, or a file and its line numbers |
+| `ended` | `null` until the launch ends; then `at`, `exitStatus` (124 if `VM_TIMEOUT` cut it short), `timedOut`, `egressDecisions` (`allow`/`deny`/`wouldDeny`/`overBudget`/`hostLocal` counts from the audit log; `complete`, false when the log reached its 64 MiB cap and the counts are of what it holds, and `unlogged`, the decisions the proxy counted past the cap; null outside shadow/enforce), `apiUsage` (per model endpoint: `requests`, `refused`, `tokens` by kind, `unknownUsage`, `budget`, `exhausted` — the proxy's usage file; null outside shadow/enforce), and `egressVerdict` (see below; null outside shadow/enforce) |
 
 A record whose `ended` is still `null` after the launcher has gone is one whose
 launcher was killed. A record already at the path is removed when the launcher
 starts, so a launch that is refused before boot leaves none, rather than the
-previous run's. The file is owner-only and replaced whole on each write, from a
+previous run's — a refusal by the config files included, except for a user file
+that cannot be read, which may be what names the record. `--show-config`
+removes nothing. The file is owner-only and replaced whole on each write, from a
 fresh file of its own. It may not be anywhere the guest can write — inside
 `WORK_DIR`, this launcher's state (`$XDG_DATA_HOME/<agent>-microvm`),
 `AGENT_HOME`, or a writable share; a symlinked parent is followed to where the
@@ -638,6 +645,8 @@ claude_microvm.slice
     claude_microvm-<id>-agent-home.service  virtiofsd for agent home
     claude_microvm-<id>-guest.service       virtiofsd for the read-only guest share
     claude_microvm-<id>-egress.service      the egress proxy or follower, when the policy runs one
+    claude_microvm-<id>-net.service         passt, the network, in open/monitor/alert
+    claude_microvm-<id>-loopback-canary.service  the host-loopback check's canary, ditto, unless HOST_LOOPBACK=1
 ```
 
 The scope holds the VM's processes, and the slice the whole launch, so each
@@ -808,13 +817,35 @@ prompt.md  task.json
   reach a running guest, and the copy goes with the instance directory when
   the launch ends. It lives in the runtime dir, which is tmpfs: it costs host
   memory for as long as the VM runs, so it is for prompts and task data, not
-  datasets — put those in the project.
+  datasets — put those in the project. What one launch may take is
+  `MICROVM_CONTEXT_MAX`, in MiB (default `32`, as `VM_MEM` and `VM_STORE_SIZE`
+  are): a larger context is refused, with the size found, before anything is
+  copied.
 - **Refused, not skipped.** A path that does not exist or cannot be read, or a
   directory holding anything but regular files and directories — a symlink, a
   FIFO, a socket, a device — stops the launch before anything starts. A
   launch without its context is not the launch that was asked for. (A symlink
   would also mean something else in the guest, which resolves it against its
-  own filesystem.) The path itself may be a symlink; it is resolved.
+  own filesystem.) The path itself may be a symlink; it is resolved. The same
+  is judged again on the copy, which only the launcher writes, just before the
+  guest share is exported, so a path that changes while the launch starts is
+  refused too, not handed over as it then was. The copy is read from the
+  directory as entered once (`cd -P`, checked to be where the path resolved),
+  so an ancestor swapped for a symlink meanwhile is not followed; hardlinks
+  stay hardlinks within the copy, so it takes what the limit measured.
+- **Where the path is.** A path under a directory the guest can write
+  (`WORK_DIR`, the agent home, the data directory, a writable share) must
+  resolve to somewhere under it too. Otherwise a symlink the guest left in
+  its place — to `~/.ssh`, say, which holds nothing of the launcher's and
+  only regular files — would be followed by the next launch. Name the real
+  path.
+- **Not the launcher's own state.** The context may not be, contain or lie in
+  what the launcher keeps: the runtime roots (every running launch's env file,
+  API keys included), the data directory (every agent home, sign-ins included),
+  or an explicit `AGENT_HOME` and the directories beside it. The checks are an
+  extra share's, both ways. For the same reason an
+  [`EGRESS_ENDPOINTS`](#user-defined-endpoints-egress_endpoints) `credential.file` may not be
+  inside the context, or be it.
 - **Visible.** The session contract lists it on the guest-share row — from
   where, how many files, how big — and `instance.json` records the host path
   as `context` (`null` without one).
@@ -868,12 +899,11 @@ The VM provides strong isolation from the host:
 - **Filesystem** — only `/work` and the home directory are shared read-write; everything else is VM-local and ephemeral
 - **Nix store** — the host's `/nix/store` is shared as the lowerdir of the guest's store overlay, exported `readonly=on` so the guest cannot write through it
 - **Processes** — completely isolated (separate kernel)
-- **Network** — user-mode NAT: [passt](https://passt.top) in the unsealed modes, QEMU's slirp in the sealed ones; the VM can reach the internet but can't bind host ports. Its gateway, `10.0.2.2`, is not the host: a service on the host's loopback is out of its reach, unless `HOST_LOOPBACK=1` opens that path again, or a sealed mode's proxy connects there from the host: `shadow` lets every `CONNECT` through, and `enforce` does when its allowlist names that address or a name that resolves to it (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
+- **Network** — user-mode NAT: [passt](https://passt.top) in the unsealed modes, QEMU's slirp in the sealed ones; the VM can reach the internet but can't bind host ports. Its gateway, `10.0.2.2`, is not the host: a service on the host's loopback is out of its reach, unless `HOST_LOOPBACK=1` opens that path again in the unsealed modes. In the sealed modes neither the network nor the proxy leads there (see [Egress policy](#egress-policy)). `EGRESS_POLICY=monitor|alert` records everything the guest talks to from the host side; `EGRESS_POLICY=shadow|enforce` seals the netdev behind a host-side proxy that holds the API keys — see [Egress policy](#egress-policy)
 
 Every launch prints a **session contract** before boot: project path and mount
 mode, agent home, the [guest share](#per-launch-instance-directory) and what
-this launch put in it, whether the dev shell evaluated the project's Nix code
-on the host, workspace guard, egress mode, which env vars reach the guest
+this launch put in it, workspace guard, egress mode, which env vars reach the guest
 (names only, never values), container state, resources, and the launch's ID
 with the command that stops it — so what a run can reach is
 visible while it is still cheap to stop. Each row carries a status dot (green:
@@ -891,17 +921,6 @@ marked `⚠`.
 
 A few things worth knowing before pointing this at code you don't trust:
 
-- **`DIRENV_ALLOW=1` evaluates the work directory's Nix code on the host.** The dev
-  shell cache runs `nix print-dev-env` (or `devenv print-dev-env`) against
-  `$WORK_DIR` *outside* the VM, before boot. Since the guest can write `/work`,
-  a `flake.nix` or `devenv.nix` modified during a session would be evaluated on
-  the host on the next launch — a guest-to-host path that needs no kernel bug.
-  The launcher therefore fences it: when the Nix files changed since the last
-  evaluation, it prompts before evaluating (and refuses in non-interactive
-  runs); `DIRENV_REEVAL=1` skips the prompt deliberately. A first-time
-  evaluation — your own fresh `DIRENV_ALLOW=1` — proceeds without one. Still:
-  don't combine `DIRENV_ALLOW=1` with a `WORK_DIR` whose contents you wouldn't
-  run on the host yourself.
 - **The guest can write workspace paths whose contents execute on the host
   later** — `.git/hooks`, `.git/config`, the hook directories and managers a
   `core.hooksPath` can point at (`.githooks`, `.husky`,
@@ -989,21 +1008,13 @@ Copying a long line off the screen can still break it into several: the agent
 draws its own output row by row, and a terminal can only join back lines it
 wrapped itself.
 
-### Nix dev shell support
+### Nix dev shells
 
-If your project has a `flake.nix` dev shell or uses [devenv](https://devenv.sh/), set `DIRENV_ALLOW=1` to make those tools available inside the VM:
-
-```sh
-DIRENV_ALLOW=1 WORK_DIR=/path/to/project make claude.run
-```
-
-The dev shell environment is cached on the host and sourced on VM boot — no nix evaluation inside the guest:
-
-- **Flake projects** (`flake.nix`): cached via `nix print-dev-env`
-- **Flake-based devenv** (`flake.nix` + `devenv.nix`): cached via `nix print-dev-env --impure`
-- **devenv without a flake** (`devenv.nix`, as written by `devenv init`): cached via `devenv print-dev-env` (requires `devenv` on host PATH)
-
-The cache is invalidated automatically when `flake.nix`, `flake.lock`, `.devenv.flake.nix`, `devenv.nix`, `devenv.yaml`, or `devenv.lock` changes. If caching fails, check `~/.microvm-devshell.err` inside the VM for the error. A launch that finds nothing to cache, or that needs `devenv` when it is not on PATH, says so on the console.
+The launcher evaluates nothing of the project on the host. Inside the VM,
+`nix develop` builds the project's dev shell from its `flake.nix`, with the
+guest's own Nix and writable store. (`DIRENV_ALLOW`, which used to evaluate
+it on the host before boot, is gone: a guest could switch off the prompt that
+guarded it. A launch that still sets it is refused.)
 
 ### Custom CA certificates
 
@@ -1023,29 +1034,39 @@ The custom certificates are appended to the system CA bundle at boot, before the
 
 By default the VM has unrestricted outbound access (`EGRESS_POLICY=open`).
 
-> **The host's loopback is out of reach unless `HOST_LOOPBACK=1`, or the
-> mode is `shadow`.** User-mode networking usually maps the guest's
-> gateway, `10.0.2.2` (and `fec0::2`), to the host's `127.0.0.1` (and
-> `::1`), so that a service that listens only on the host's loopback — a dev
-> server, a database, a metrics endpoint, an admin UI without a password —
-> answers the guest, outside any allowlist. The unsealed modes (`open`,
-> `monitor`, `alert`) run on [passt](https://passt.top) with that mapping
-> off (`--no-map-gw`), held on the host side where root in the guest cannot
-> undo it; the guest keeps slirp's addresses (`10.0.2.15`, gateway
-> `10.0.2.2`, DNS `10.0.2.3`), and only DNS to `10.0.2.3` still goes to the
-> host's resolver, wherever it listens. `HOST_LOOPBACK=1` turns the mapping
-> back on, for a registry cache or a model server on the host's loopback
-> (see [Registry mirrors](#registry-mirrors)). Services the host offers on
-> other addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable,
-> as from any machine on the network. The sealed modes stay on slirp and
-> close it with `restrict=on`, and the guest checks the seal at boot (see
-> [Sealed modes](#sealed-modes-shadow-and-enforce)). The proxy is still a
-> way to the host, though: it connects from the host, so
-> `CONNECT 127.0.0.1:<port>` reaches the host's loopback. `shadow` lets
-> every `CONNECT` through and only records `would_deny`; `enforce` refuses
-> it unless the allowlist names that address, or a name that resolves to
-> it. Use `enforce` when anything on the host's loopback must stay out of
-> the agent's reach.
+> **The host's loopback is out of reach unless `HOST_LOOPBACK=1`.**
+> User-mode networking usually maps the guest's gateway, `10.0.2.2` (and
+> `fec0::2`), to the host's `127.0.0.1` (and `::1`), so that a service that
+> listens only on the host's loopback — a dev server, a database, a metrics
+> endpoint, an admin UI without a password — answers the guest, outside any
+> allowlist. The unsealed modes (`open`, `monitor`, `alert`) run on
+> [passt](https://passt.top) with that mapping off (`--no-map-gw`), held on
+> the host side where root in the guest cannot undo it; the guest keeps
+> slirp's addresses (`10.0.2.15`, gateway `10.0.2.2`, DNS `10.0.2.3`), and
+> only DNS to `10.0.2.3` still goes to the host's resolver, wherever it
+> listens. `HOST_LOOPBACK=1` turns the mapping back on, for a registry cache
+> or a model server on the host's loopback (see
+> [Registry mirrors](#registry-mirrors)). What keeps the mapping off is
+> `--no-map-gw` itself, with the passt that agent-vm pins, the one
+> `tests/passt-host-loopback.nix` runs. On top of that, each launch has a
+> tripwire for a regression on the machine it runs on: the launcher listens
+> on a free port of the host's loopback (a canary,
+> `claude_microvm-<id>-loopback-canary`, that accepts and closes), and the
+> guest tries to reach it through its gateway (`10.0.2.2` and `fec0::2`) at
+> boot, before the agent starts, once it has a route to both, for at most two
+> seconds. If it connects, or a route is still missing after 30 seconds, the
+> agent does not start, and the console names `HOST_LOOPBACK=1` as the way to
+> allow it on purpose (override with `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`).
+> It is a tripwire, not a proof: with no listener the probe would pass too,
+> so a canary that fails after it was up stops the launch. One killed
+> outright on the host (SIGKILL, the OOM killer) cannot, which no guest can
+> bring about. The session contract's `loopback` row says it is checked. Services the host offers on other
+> addresses (`0.0.0.0`, its LAN address, `docker0`) stay reachable, as from
+> any machine on the network. The sealed modes stay on slirp and close it
+> with `restrict=on`, and the guest checks the seal at boot (see
+> [Sealed modes](#sealed-modes-shadow-and-enforce)); their proxy, which
+> connects from the host, never connects to the host's own addresses, in
+> either mode (`host_local`).
 
 Two observe-only modes record what the guest talks to, without blocking anything:
 
@@ -1065,6 +1086,16 @@ to ~1.8 KiB, and SNI extraction needs the whole thing — while bulk transfers
 (TSO super-frames of up to 64 KiB) still truncate to 4 KiB each. When the session ends, a summary is printed and saved under
 `<agent-home>-egress/` (a host-only directory, never shared into the guest),
 and the raw capture is deleted — set `EGRESS_KEEP_PCAP=1` to keep it.
+
+The capture grows with the guest's traffic, on the host's disk, for as long as
+the session runs: once it has reached `EGRESS_PCAP_MAX` (default 1024 MiB)
+it is stopped, the VM goes on, and the report says that traffic after that
+point is not in it. The size is looked at every five seconds, so the capture
+can end up past the cap by what the guest sent in between: a threshold, not
+a quota.
+Nothing caps what the guest writes to its shares, though: `/work` and the
+agent home are host directories, with the host filesystem's free space and
+quotas, if it has any, as their only limit.
 
 All egress files live in a host-only sibling of the agent home,
 `~/.local/share/<agent>-microvm/<project>-<hash>-egress/`, one set per
@@ -1119,7 +1150,15 @@ domain is a line in a log and in the session-end report, nothing more.
 
 One caveat on the observe modes: attribution is DNS- and SNI-based, so
 traffic to a hardcoded IP (or with an encrypted ClientHello) appears as
-`ip:port` under "no observed hostname" rather than by name.
+`ip:port` under "no observed hostname" rather than by name. A TCP connection
+or a UDP flow (DNS and DHCP aside) to the gateway, `10.0.2.2` or `[fec0::2]`,
+is always listed there and marked as the gateway: it reaches the host's
+loopback only with `HOST_LOOPBACK=1`, and the report shows what the guest
+tried either way. A DNS query counts under the domains queried, and ICMP is
+not captured. IPv6 link-local and multicast traffic, DHCPv6 among it, is left
+out, as are IPv4 multicast and broadcast; IPv4 link-local
+(`169.254.0.0/16`, the cloud metadata service among it) is listed like any
+other address.
 
 #### Sealed modes: shadow and enforce
 
@@ -1147,14 +1186,26 @@ The guest gets `HTTP(S)_PROXY` pointing at it, and:
   exfiltration channel via its upload endpoints). Claude gets exactly
   `/v1/messages` and `/v1/messages/count_tokens`, not the batches API below
   them, which stores results for later retrieval. `enforce` refuses other
-  paths; `shadow` forwards them and records `would_deny` — except that with
+  paths; `shadow` forwards them without the host's key (so they typically
+  fail upstream, 401) and records `would_deny` — except that with
   `API_BUDGET_TOKENS` set, a path whose spend the proxy cannot read (a
   batch) is refused `over_budget` in both modes (see
-  [API budget](#api-budget)). The grant binds the host's key, not every
-  token: Claude's allowlist has `anthropic.com` for its other calls (feature
-  flags, telemetry, mcp-proxy), so a client holding its own token, as under
-  OAuth login, can still reach any API path through a `CONNECT` tunnel —
-  outside the grant and outside the budget.
+  [API budget](#api-budget)).
+- **In `enforce`, a token of the guest's own stays on the grant too.** Under
+  OAuth login the client holds its own token, and a `CONNECT` tunnel to
+  `api.anthropic.com` would take it to every API path, outside the grant and
+  the budget. Claude's endpoint closes that tunnel by default: Claude Code
+  sends the model API through the endpoint, and works with its direct calls to
+  `api.anthropic.com` refused (prompts, tools, `/status`, `/usage`; the OAuth
+  refresh goes to `platform.claude.com`). The launcher turns Claude Code's
+  nonessential traffic off with it (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+  which `EXTRA_ENV` can override), and the exit summary counts the refusals as
+  expected. `EGRESS_BUILTIN_TUNNEL=open` opens the tunnel again, e.g. for
+  claude.ai connectors (untested). Gemini's and Codex's hosts are not measured
+  yet and stay open. `shadow` gives no such guarantee: it refuses nothing, so
+  it lets a closed tunnel through (recording `would_deny`), and with no host
+  key an off-grant request to the endpoint carries the guest's token upstream
+  (recorded `would_deny` too).
 - **Everything else is an opaque `CONNECT` tunnel**, never decrypted,
   checked against the same tiered allowlist as `alert` — with one addition:
   an entry may grant a port, e.g. `github.com:22` for git over SSH (ssh is
@@ -1187,6 +1238,66 @@ automatically via the
 host's own proxy environment. Claude Code's WebSearch and WebFetch tools
 execute server-side on Anthropic's infrastructure, so they appear here only as
 traffic to `api.anthropic.com`.
+
+#### User-defined endpoints: `EGRESS_ENDPOINTS`
+
+The proxy can hold other credentials the way it holds the model API keys: a
+forge token, a registry's, an internal API's. `EGRESS_ENDPOINTS=<file>` names
+a JSON list of endpoints. Each credential stays on the host; the guest reaches
+the endpoint at `EGRESS_ENDPOINT_<NAME>_URL`
+(`http://10.0.2.100:3128/<name>`, the name upper-cased, `-` as `_`), and the
+proxy adds the credential upstream. Sealed modes only: outside `shadow` and
+`enforce` the launch is refused.
+
+```json
+[ { "name": "forge",
+    "upstream": "https://forgejo.example",
+    "credential": { "env": "FORGE_TOKEN" },
+    "auth": { "scheme": "basic", "user": "agent-bot" },
+    "rules": [ "GET /team/app.git/info/refs",
+               "POST /team/app.git/git-upload-pack$",
+               "POST /team/app.git/git-receive-pack$" ],
+    "git": true } ]
+```
+
+| field | |
+|---|---|
+| `name` | `[a-z][a-z0-9-]*`, unique, not `anthropic`, `gemini` or `openai`; the endpoint is `/<name>` on the proxy |
+| `upstream` | `https://<host>[:<port>][/<base path>]`, no trailing slash. A base path is part of the guest's URL, and the rules are relative to it |
+| `credential` | `{"env": "NAME"}`, a variable in the launcher's environment, passed to the proxy by name; or `{"file": "/abs/path"}`, a key file (`{"value": …, "expires_at": …}`) the proxy re-reads on every request, so a refresher can rotate it. Required |
+| `auth` | how the credential goes in `Authorization`: `{"scheme": "bearer"}` (the default), `{"scheme": "basic", "user": …}` (git over HTTPS: `x-access-token` on GitHub, the account name on Forgejo), `{"scheme": "token"}` (the Gitea/Forgejo API) |
+| `header` | instead of `auth`: a header of its own that carries the credential as it is, e.g. `private-token` |
+| `rules` | what the endpoint admits, in microvm-policy's [rule syntax](https://github.com/nix-gizmos/microvm-policy#endpoint-rules-allowedpaths): `[METHOD ]/path[$]`, `*` for one path segment, matched case-sensitively against the path as sent. Anything else gets 403 |
+| `tunnel` | `closed` (the default) refuses `CONNECT` to the upstream's exact host on every port, allowlisted or not, so no credential of the guest's own can get round the rules — in `enforce`; `shadow` records such a `CONNECT` as `would_deny` and lets it through. `open` leaves the host to the allowlist, for a host that is needed otherwise too (`github.com` for Nix fetches); the contract shows it as bypassable. The launcher warns when a `closed` endpoint's host is on the allowlist, since that entry then does nothing for it |
+| `git` | `true` writes a git config for this launch, system-wide in the guest, that sends `https://<host>/`, `ssh://git@<host>/` and `git@<host>:` URLs to the endpoint, so clones and remotes need no change |
+
+The file is checked before boot: types, names, URL forms, rules, and that
+each credential is there on the host (a set variable, a readable file). The
+session contract shows each endpoint (upstream, rules, the credential's name,
+the tunnel), and so does the [launch record](#launch-record). `API_BUDGET_*`
+caps the model endpoints only. In `shadow` the proxy forwards everything, but
+adds an endpoint's credential only where its rules allow.
+
+Rules for git over HTTPS on a forge:
+
+- **Read-only, one repository:** `"GET /team/app.git/info/refs"`,
+  `"POST /team/app.git/git-upload-pack$"`.
+- **Push to one repository:** add `"POST /team/app.git/git-receive-pack$"`
+  (the example above).
+- **An owner's repositories:** `*` for the repository —
+  `"GET /team/*/info/refs"`, `"POST /team/*/git-upload-pack$"`, … — or
+  `/*/*/…` for every repository on the host.
+- **A pull request on Forgejo without the API:** with the push rule,
+  `git push origin HEAD:refs/for/main -o title="…" -o description="…"` opens
+  one (AGit).
+
+Rules match the path as git sends it: `/team/app.git/…` and `/team/app/…` are
+different paths, so write the rules in the form your remotes use. Git never
+prompts for a password on an endpoint: a request outside the rules fails.
+
+The rules decide which repositories, and read or write. Which refs a push may
+update is the forge's to decide: protect the default branch and tags, and use a
+bot account with a token scoped to its repositories.
 
 #### API budget
 
@@ -1253,8 +1364,8 @@ Inside the VM, `vm-work-diff` lists what the session changed (`--patch` for
 a unified diff), and anything worth keeping is copied to `/home/agent`, which
 remains a persistent host share. Two things to know: writes to `/work` cost
 VM memory in this mode (the upper layer is a tmpfs), and the host-side
-tooling that reads the project before boot (`DIRENV_ALLOW` caching, settings
-seeding) sees the pristine host state, as before.
+tooling that reads the project before boot (settings seeding) sees the
+pristine host state, as before.
 
 ### Extra environment variables
 
@@ -1280,6 +1391,18 @@ history.
 Values may contain `=` (only the first one splits), but **not** commas — those
 always separate entries. Whitespace around an entry is trimmed. Invalid variable
 names and bare names that aren't set on the host are skipped with a warning.
+
+`EXTRA_ENV` may not name the keys the launcher writes as the guest's policy:
+`EGRESS_POLICY`, `EGRESS_PROXY_ADDR`, `EGRESS_SEAL_PROBE`,
+`HOST_LOOPBACK_PROBE`, `WORKSPACE_MODE` and `WORKSPACE_GUARD`. Written after
+them, such an entry would change what the guest enforces while the session
+contract shows what the launcher set; the launch is refused instead. Set
+`WORKSPACE_GUARD` and the others themselves.
+
+A host variable named like an agent setting (`CLAUDE_CODE_*`, `ANTHROPIC_*`,
+`DISABLE_*`, `GEMINI_*`, `CODEX_*`, `OPENAI_*`) that `EXTRA_ENV` does not
+forward does nothing in the guest; the session contract lists such variables
+under `host env`.
 
 Because agent config files live in the agent home directory (host-provided) and
 can interpolate environment variables, this is also the way to point an agent at
@@ -1312,58 +1435,203 @@ Rebuild with `make claude`.
 
 | Resource | Default |
 |----------|---------|
-| RAM      | 8192 MB (CRI module overrides base 4096 MB) |
-| vCPUs    | 4       |
-| Network  | User-mode (SLiRP) |
+| RAM      | 8192 MB (`VM_MEM`, or `claude-vm.agent.mem` in the guest) |
+| vCPUs    | 4 (`VM_VCPU`, or `claude-vm.agent.vcpu`) |
+| Network  | User-mode: passt under `open`/`monitor`/`alert`, QEMU's slirp, sealed behind the proxy, under `shadow`/`enforce` |
 | Work dir | Host directory via virtiofs (read-write) |
 | Home dir | `~/.local/share/<agent>-microvm/<basename>-<hash>`, or `by-name/<name>/home` under `MICROVM_NAME` (shared across instances) or custom via `AGENT_HOME` |
 | Root fs  | RAM-backed tmpfs (50% of `VM_MEM`) |
 | Nix store | Host store read-only over 9p, plus a 10 GiB sparse disk for what the VM writes — see [Writable Nix store disk](#writable-nix-store-disk) |
 
+### Configuration
+
+Every setting below can come from five places; a later one wins:
+
+1. its default;
+2. a [profile](#profiles), if one is named;
+3. your user file, `~/.config/agent-vm/config` (`$XDG_CONFIG_HOME/agent-vm/config`);
+4. the project's file, `.agent-vm.conf` at the workspace root;
+5. the environment, for a one-off change.
+
+Both files hold `KEY=value` lines with the variable names of the table below,
+and `#` comment lines (a `#` after a value is part of the value):
+
+```sh
+# ~/.config/agent-vm/config
+EGRESS_POLICY=enforce
+API_BUDGET_TOKENS=2000000
+# An API key only if the file is mode 600
+ANTHROPIC_API_KEY=sk-ant-…
+# A comma-separated setting may take one entry per line instead
+EXTRA_ENV=DISABLE_TELEMETRY=1
+EXTRA_ENV=TZ=Europe/Berlin
+```
+
+The files are parsed, never sourced. A value is the rest of the line,
+trimmed; one pair of matching quotes around it is removed. There are no
+escapes, no `$` expansion and no commands, and a `~` only as a leading `~/` in
+a path. A relative path is relative to the file's directory. An unknown key is
+an error that names the nearest setting, and so is a key set twice (except a
+comma-separated one). The user file and its directory must be yours and
+writable by no one else; with an API key in it, the file must be readable by
+no one else either (`chmod 600`). Neither it nor the trust state below may
+lie in a directory the launch shares into the guest.
+
+To see what a launch would use, and where each value came from, without
+booting:
+
+```sh
+nix run github:nix-gizmos/agent-vm/<tag>#claude -- --show-config
+```
+
+The session contract lists the settings that are not defaults by where they
+came from, and the [launch record](#launch-record) keeps the same under
+`config`.
+
+**The project file is trusted per change.** The agent can write the
+workspace, so the launcher reads `.agent-vm.conf` only once you have accepted
+it as it is. The first time, and after every change to it or to a file it
+names (an allowlist, a settings file, CA certificates — for a directory, the
+regular files at its top level, at most 64), the launch stops and shows the file, or
+its diff against the version you last trusted, with control characters made
+visible. At a terminal it asks; `--trust` accepts it up front; a launch with
+no one to ask (no terminal, or `NO_PAUSE=1`) refuses it. The trusted version
+and copies of the files it names are kept in
+`~/.local/state/agent-vm/trusted/` (`$XDG_STATE_HOME`), and the launch uses
+those copies, not the workspace's files: one set per trusted version, never
+changed, so a launch keeps the set it checked; a set no launch has used for an
+hour goes at the next trust. A trust, and a save from `c` at the pause, take
+`~/.local/state/agent-vm/config.lock` for the moment they write, so two
+launches doing either at once wait for each other. It is advisory: editing a
+config file is never blocked, and the change shows at the next launch.
+
+Some settings never come from the project file, trusted or not: those that
+reach the host's data or hold a secret — API keys, `WORK_DIR`, `AGENT_HOME`,
+`LAUNCH_RECORD`, `HOST_LOOPBACK`, `EGRESS_ENDPOINTS` (its credentials are host
+variables and files). Paths (`EGRESS_ALLOWLIST`, `AGENT_SETTINGS`,
+`EXTRA_CA_CERTS`, shares) must lie inside the project, and `EXTRA_ENV` takes
+only `NAME=value` entries there, since a bare name forwards a host variable.
+The table's last column says which is which.
+
+#### Profiles
+
+A profile is a named set of settings for a use case. `PROFILE=<name>` picks
+one, in any of the layers above, and its lines fill only the settings that no
+layer sets: to change one thing, set that one setting. Two are built in:
+
+- **`develop`**: everyday work in a project. `EGRESS_POLICY=enforce` with the
+  built-in allowlists (package registries, forges, docs): the model API and
+  those hosts, nothing else. Plus a budget: `API_BUDGET_REQUESTS=3000` and,
+  where tokens are counted (claude, pi), `API_BUDGET_TOKENS=50000000`. The
+  workspace is written through, as without a profile. The usual adjustments
+  are a host the allowlists miss (`EGRESS_ALLOW`), a different budget, and
+  `EGRESS_POLICY=shadow` to see what `enforce` would refuse. The profile's
+  file ends with an example of a forge endpoint that may push to one
+  repository ([`EGRESS_ENDPOINTS`](#user-defined-endpoints-egress_endpoints)).
+- **`audit`**: an agent that reads a repository and reports on it, and changes
+  nothing; what microvm-audit configures. `enforce` with no allowlist
+  (`EGRESS_BUILTIN=0`): the model API only, so no registry, no forge, no push.
+  An ephemeral workspace (`WORKSPACE_MODE=ephemeral`) with `WORKSPACE_GUARD=1`,
+  an ephemeral agent home, no container storage, `VM_TIMEOUT=3h`, and a budget
+  (`API_BUDGET_REQUESTS=5000`; `API_BUDGET_TOKENS=30000000` where counted). A
+  report that must outlive the VM goes to a writable share the flavor declares.
+
+`--show-config` names the profile and the path of its file; each built-in one
+starts with its guide, as comments. The session contract lists the settings a
+profile set under `profile <name>`, and the [launch record](#launch-record)
+names it.
+
+A profile file of your own is `PROFILE=/path/to/file` (anything with a `/`),
+in the same format: a copy of a built-in one is a start. It is held to the
+user file's rules — yours, writable by no one else, not in a directory the
+guest gets — and may not set what says *where* a launch runs (`WORK_DIR`,
+`AGENT_HOME`, `LAUNCH_RECORD`, shares), hold an API key, or name another
+profile. `.agent-vm.conf` may only name a built-in profile; settings of the
+project's own go in `.agent-vm.conf` itself.
+
+#### Configure at the pause
+
+At the pause before boot, `c` and Enter opens a menu of the settings a
+launch is usually adjusted by: the profile, the egress mode, the built-in allowlists,
+the budget, the workspace and agent-home modes, the write guard, memory,
+vCPUs and the time limit. Each shows its value, where that came from and its
+help. Then the changes go:
+
+- **for this launch only**, as if set in the environment;
+- **to your user file**, or **to `.agent-vm.conf`**: one `KEY=value` line
+  per setting, replacing the one that was there, every other line and
+  comment kept. A new user file is mode 600. An empty value removes the
+  line.
+
+The launch then stops what it started and starts over, with the environment
+and arguments it was started with: the files are read again, the contract
+shows the new settings, and a changed `.agent-vm.conf` is shown for trust,
+as any change to it is. A setting the environment sets still wins over a
+file; the menu says so. The menu writes nothing but those files, which work
+without it.
+
+A wrapper script that exports settings and runs `nix run …` shrinks to the
+user file and one pinned `nix run`.
+
 ### Environment variables
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `WORK_DIR` | Host directory to mount at `/work` | Current directory |
-| `AGENT_HOME` | Host directory for agent state (mounted at `/home/agent`) | `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/by-name/<name>/home` under `MICROVM_NAME` |
-| `AGENT_HOME_MODE` | `persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence) | `persistent` |
-| `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, `microvm-list`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name |
-| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) |
-| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only — see [Per-launch context](#per-launch-context) | (none) |
-| `MICROVM_START_DIR` | Guest directory the agent starts in, e.g. `/work/tasks/fix-parser`. Absolute, with no `.`, `..` or empty components; one under `/work` must exist in `WORK_DIR` — see [Start directory](#start-directory) | `/work` |
-| `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — |
-| `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` |
-| `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) |
-| `VM_MEM` | VM memory in MB | `8192` |
-| `VM_VCPU` | VM vCPU count | `4` |
-| `VM_TIMEOUT` | Wall-clock limit on the VM, in seconds or with an `s`/`m`/`h` suffix: then the power button, `quit` after `VM_TIMEOUT_GRACE`, and exit status 124 — see [Wall-clock limit](#wall-clock-limit) | `0` (none) |
-| `VM_TIMEOUT_GRACE` | How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped | `60` |
-| `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) |
-| `DIRENV_ALLOW` | Set to `1` to load the project's dev shell (flake.nix or devenv) into the agent's environment | `0` |
-| `DIRENV_REEVAL` | Set to `1` to re-evaluate changed project Nix files on the host without the interactive prompt (see [Hardening notes](#hardening-notes)) | (prompt) |
-| `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) |
-| `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` |
-| `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) |
-| `ENABLE_CRI` | Comma-separated list of container runtimes to activate: `containerd`, `crun`, `crio`, `docker`, `podman` | (disabled) |
-| `CRI_STORAGE_SIZE` | Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support) | `30720` (30 GiB) |
-| `REGISTRY_MIRRORS` | Registry mirrors for the container runtimes, comma-separated `<registry>=http[s]://<host>[:<port>]`, e.g. `docker.io=http://10.0.2.2:5101`. A mirror on the host's loopback needs `HOST_LOOPBACK=1`. Each runtime tries the mirror first and falls back to the registry. Ignored under `shadow`/`enforce` — see [Registry mirrors](#registry-mirrors) | (none) |
-| `VM_STORE_SIZE` | Cap on the writable Nix store disk in MiB. Sparse, and recreated on every launch, so it applies to every run. Minimum 1024; `0` is rejected — see [Leaving nothing on the host](#leaving-nothing-on-the-host) | `10240` (10 GiB) |
-| `ANTHROPIC_API_KEY` | API key for Claude Code (claude flavor) | — |
-| `GEMINI_API_KEY` | API key for Gemini CLI (gemini flavor) | — |
-| `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — |
-| `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) |
-| `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` |
-| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` |
-| `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) |
-| `EGRESS_ALLOWLIST` | Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce` | (none) |
-| `EGRESS_BUILTIN` | `0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy) | `1` |
-| `EGRESS_DENY` | Allowlist domains to remove for `alert`/`shadow`/`enforce`, comma-separated: drops each entry that is a listed domain or below one, after all additions. Cannot narrow a broader entry (warns instead) | (none) |
-| `API_BUDGET_REQUESTS` | Requests the session may send to each model endpoint in `shadow`/`enforce`; past it the proxy refuses them (403). See [API budget](#api-budget) | (none) |
-| `API_BUDGET_TOKENS` | Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget) | (none) |
-| `EGRESS_KEEP_PCAP` | Set to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) |
-| `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` |
-| `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) |
-| `AGENTS_ARGS` | Extra arguments appended to the agent launch command. Use for one-shot prompts (e.g. `'-p "summarize this repo"'`) or to enable dangerous flags (e.g. `--dangerously-skip-permissions`). Re-parsed via `eval`, so quoting works. | (none) |
+The launcher checks every value before it starts anything, against
+`lib/settings.nix`, which this table is generated from. A value of the wrong
+form is refused: an integer out of range, a word not on the list, anything but
+`0` or `1` for an on/off setting. A setting that only some egress modes read
+gets a warning in the others. A budget or endpoints file, which would give no
+protection there, is refused.
+
+<!-- BEGIN settings-table: generated from lib/settings.nix; nix run .#settings-doc -- --write -->
+| Variable | Description | Default | In `.agent-vm.conf` |
+|----------|-------------|---------|---------------------|
+| `WORK_DIR` | Host directory to mount at `/work` | Current directory | no |
+| `AGENT_HOME` | Host directory for agent state (mounted at `/home/agent`) | `$XDG_DATA_HOME/<agent>-microvm/<basename>-<hash>`; `…/by-name/<name>/home` under `MICROVM_NAME` | no |
+| `AGENT_HOME_MODE` | `persistent` (one agent home per project, kept) or `ephemeral` (a fresh one for the launch, removed with its CRI and store images when it ends; egress logs kept) — see [Home directory persistence](#home-directory-persistence) | `persistent` | yes |
+| `SHARE_<NAME>` | Host directory for each share the guest declares in `claude-vm.shares` (flakes built with `lib.mkRunner`), the name upper-cased with `-` as `_`; required for every declared share — see [Extra shares](#extra-shares) | — | a path inside the project |
+| `MICROVM_NAME` | What the launch is called: QEMU's name and process title (`microvm@<name>-<agent>-vm`), `instance.json`, unit descriptions, the session contract, and the default agent home (`<agent>-microvm/by-name/<name>/home`, shared by every launch with that name). Letters, digits, `_`, `.` and `-`, starting with a letter or digit, used whole — see [Naming a launch](#naming-a-launch) | the first 12 characters of the project directory's name | yes |
+| `MICROVM_NAMESPACE` | Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces) | (`claude_microvm` / `claude-microvm`) | yes |
+| `MICROVM_START_DIR` | Guest directory the agent starts in, e.g. `/work/tasks/fix-parser`. Absolute, with no `.`, `..` or empty components; one under `/work` must exist in `WORK_DIR` — see [Start directory](#start-directory) | `/work` | yes |
+| `MICROVM_CONTEXT` | Host file or directory copied, at launch, to `/run/microvm/context/` for this launch alone (read-only; `MICROVM_CONTEXT_DIR` in the guest names it). Regular files and directories only; not the launcher's own state, and under a directory the guest can write it must stay there once resolved — see [Per-launch context](#per-launch-context) | (none) | a path inside the project |
+| `MICROVM_CONTEXT_MAX` | Most a `MICROVM_CONTEXT` may take, in MiB, as it lies on disk; a larger one is refused with the size found — see [Per-launch context](#per-launch-context) | `32` | yes |
+| `WORK_CACHE` | virtiofsd cache policy for `/work`: `auto`, `always`, `never` or `metadata` — see [Work share caching](#work-share-caching) | `auto` | yes |
+| `AGENT_SETTINGS` | Host path to a settings file seeded into the agent home before boot (flavor-specific destination, e.g. `.claude/settings.json`) — see [Pre-seeding agent settings](#pre-seeding-agent-settings) | (none) | a path inside the project |
+| `VM_MEM` | VM memory in MB | `8192` | yes |
+| `VM_VCPU` | VM vCPU count | `4` | yes |
+| `VM_TIMEOUT` | Wall-clock limit on the VM, in seconds or with an `s`/`m`/`h` suffix: then the power button, `quit` after `VM_TIMEOUT_GRACE`, and exit status 124 — see [Wall-clock limit](#wall-clock-limit) | `0` (none) | yes |
+| `VM_TIMEOUT_GRACE` | How long the guest gets to shut down once `VM_TIMEOUT` is up, before QEMU is stopped | `60` | yes |
+| `LAUNCH_RECORD` | File to write a JSON record of what the launch ran with, before boot, and how it ended, at exit — see [Launch record](#launch-record) | (none) | no |
+| `WORKSPACE_GUARD` | Set to `1` to make host-executed workspace config paths (`.git/hooks`, `.githooks`, `.mcp.json`, `.claude/settings.json`, …) read-only inside the guest | (off) | yes |
+| `WORKSPACE_MODE` | `passthrough` (edits appear on the host instantly) or `ephemeral` (guest-side overlay: writes stay in the VM, `vm-work-diff` lists them, all is discarded at poweroff) — see [Ephemeral workspace](#ephemeral-workspace) | `passthrough` | yes |
+| `EPHEMERAL_IGNORE` | Set inside the guest, through `EXTRA_ENV=EPHEMERAL_IGNORE=1`: start the agent under `WORKSPACE_MODE=ephemeral` although `/work` is not the overlay, so its writes reach the host. For diagnosis; `WORKSPACE_MODE=passthrough` is the deliberate way. See [Ephemeral workspace](#ephemeral-workspace) | (unset) | through `EXTRA_ENV` |
+| `NO_PAUSE` | Set to `1` to boot immediately instead of waiting for Enter on the session contract (the contract still prints; `c` there configures — see [Configure at the pause](#configure-at-the-pause)). **The wait is the default since v0.16.0**: set this for any automation that runs the launcher on a terminal (tmux, `expect`, `script`, IDE tasks). Already skipped when stdin is not a terminal (pipes, cron); a one-shot `AGENTS_ARGS=-p …` run from a terminal still waits | (pause) | yes |
+| `ENABLE_CRI` | Comma-separated list of container runtimes to activate: `containerd`, `crun`, `crio`, `docker`, `podman` | (disabled) | yes |
+| `CRI_STORAGE_SIZE` | Cap on the CRI storage disk in MiB, applied when the image is first created. Sparse, so it is a ceiling rather than an allocation. `0` runs without the disk entirely. The disk is only *created* when `ENABLE_CRI` is set — see [Container runtime support](#container-runtime-support) | `30720` (30 GiB) | yes |
+| `REGISTRY_MIRRORS` | Registry mirrors for the container runtimes, comma-separated `<registry>=http[s]://<host>[:<port>]`, e.g. `docker.io=http://10.0.2.2:5101`. A mirror on the host's loopback needs `HOST_LOOPBACK=1`. Each runtime tries the mirror first and falls back to the registry. Ignored under `shadow`/`enforce` — see [Registry mirrors](#registry-mirrors) | (none) | yes |
+| `VM_STORE_SIZE` | Cap on the writable Nix store disk in MiB. Sparse, and recreated on every launch, so it applies to every run. Minimum 1024; `0` is rejected — see [Leaving nothing on the host](#leaving-nothing-on-the-host) | `10240` (10 GiB) | yes |
+| `ANTHROPIC_API_KEY` | API key for Claude Code (claude flavor) | — | no |
+| `GEMINI_API_KEY` | API key for Gemini CLI (gemini flavor) | — | no |
+| `OPENAI_API_KEY` | API key for Codex CLI (codex flavor) and Pi (pi flavor) | — | no |
+| `EXTRA_CA_CERTS` | Path to a PEM file or directory of PEM files containing custom CA certificates to trust inside the VM | (system CAs only) | a path inside the project |
+| `EGRESS_POLICY` | `open` (unrestricted), `monitor` / `alert` (observe-only: record all guest traffic, `alert` adds live off-allowlist alerts), `shadow` / `enforce` (sealed netdev, all traffic through the host-side proxy; `shadow` audits what `enforce` would deny, `enforce` denies it and keeps API keys out of the guest). See [Egress policy](#egress-policy) | `open` | yes |
+| `EGRESS_SEAL_IGNORE` | Set inside the guest, through `EXTRA_ENV=EGRESS_SEAL_IGNORE=1`: start the agent under `shadow`/`enforce` although the boot-time self-test found the seal not holding, so the guest may reach the network past the proxy. For diagnosis; `EGRESS_POLICY=open` is the deliberate way. See [Egress policy](#egress-policy) | (unset) | through `EXTRA_ENV` |
+| `HOST_LOOPBACK` | `1` lets the guest reach the host's loopback in `open`/`monitor`/`alert`: its gateway, `10.0.2.2` (`fec0::2`), then leads to the host's `127.0.0.1` (`::1`) — for a registry cache or a model server listening there. Without it, each launch checks at boot that the guest cannot reach the host's loopback, and does not start the agent if it can. Ignored under `shadow`/`enforce` — see [Egress policy](#egress-policy) | `0` | no |
+| `HOST_LOOPBACK_PROBE_IGNORE` | Set inside the guest, through `EXTRA_ENV=HOST_LOOPBACK_PROBE_IGNORE=1`: start the agent although the boot-time check reached the host's loopback (which `HOST_LOOPBACK=0` should have kept out of reach). For diagnosis; `HOST_LOOPBACK=1` is the deliberate way. See [Egress policy](#egress-policy) | (unset) | through `EXTRA_ENV` |
+| `EGRESS_ALLOW` | Extra allowlist domains for `alert`/`shadow`/`enforce`, comma-separated. An entry matches itself and every subdomain; `host:port` grants a non-443 port | (none) | yes |
+| `EGRESS_ALLOWLIST` | Path to an additional allowlist file (org or project policy), appended to the baked-in default for `alert`/`shadow`/`enforce` | (none) | a path inside the project |
+| `EGRESS_BUILTIN` | `0` leaves the baked-in allowlists out for `alert`/`shadow`/`enforce`: only `EGRESS_ALLOWLIST` and `EGRESS_ALLOW` apply, and the agent's model endpoints, which are no allowlist entry. See [Egress policy](#egress-policy) | `1` | yes |
+| `EGRESS_DENY` | Allowlist domains to remove for `alert`/`shadow`/`enforce`, comma-separated: drops each entry that is a listed domain or below one, after all additions. Cannot narrow a broader entry (warns instead) | (none) | yes |
+| `API_BUDGET_REQUESTS` | Requests the session may send to each model endpoint in `shadow`/`enforce`; past it the proxy refuses them (403). See [API budget](#api-budget) | (none) | yes |
+| `API_BUDGET_TOKENS` | Tokens (input, cache and output together) the session may spend on each model endpoint in `shadow`/`enforce` — Anthropic's API only; refused on gemini and codex. See [API budget](#api-budget) | (none) | yes |
+| `EGRESS_ENDPOINTS` | JSON file of user-defined credentialed endpoints for `shadow`/`enforce` — a forge, a registry, an internal API: the credential stays with the proxy on the host, the guest gets `EGRESS_ENDPOINT_<NAME>_URL`, and `git: true` routes the forge's git URLs there. Refused in the other modes. See [User-defined endpoints](#user-defined-endpoints-egress_endpoints) | (none) | no |
+| `EGRESS_BUILTIN_TUNNEL` | `open` or `closed`: the `CONNECT` tunnel to the built-in model endpoints' hosts in `shadow`/`enforce`. Closed, a token of the guest's own reaches only the endpoint's paths and budget in `enforce` (`shadow` records the tunnel and lets it through). Unset, Claude's (`api.anthropic.com`) is closed and Gemini's and Codex's are open; `open` restores the tunnel, e.g. for claude.ai connectors. See [Sealed modes](#sealed-modes-shadow-and-enforce) | (per endpoint) | yes |
+| `EGRESS_KEEP_PCAP` | Set to `1` to keep the raw capture after the summary is written; by default it is deleted and only the report persists | (unset) | yes |
+| `EGRESS_PCAP_MAX` | The size, in MiB, at which the capture in `monitor`/`alert` is stopped (the VM goes on), with the report saying that traffic after it is not in it. A threshold looked at every five seconds, not a quota: the capture can pass it by what the guest sends in that time | `1024` | yes |
+| `EGRESS_PCAP_MAXLEN` | Captured bytes per packet in `monitor`/`alert` | `4096` | yes |
+| `EXTRA_ENV` | Extra environment variables to forward into the VM, comma-separated. `FOO=bar` assigns a literal value; a bare `FOO` forwards `$FOO` from the host environment (keeps secrets off the command line). | (none) | literal values only |
+| `PROFILE` | A profile: `develop` or `audit`, built in, or the path of a profile file. Its settings fill those no other layer sets; `.agent-vm.conf` may name a built-in one only — see [Profiles](#profiles) | (none) | yes |
+| `AGENTS_ARGS` | Extra arguments appended to the agent launch command. Use for one-shot prompts (e.g. `'-p "summarize this repo"'`) or to enable dangerous flags (e.g. `--dangerously-skip-permissions`). Re-parsed via `eval`, so quoting works. | (none) | yes |
+<!-- END settings-table -->
 
 ### Pre-seeding agent settings
 

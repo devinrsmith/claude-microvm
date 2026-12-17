@@ -4,7 +4,7 @@
 #
 # Each launch's instance dir is $XDG_RUNTIME_DIR/claude-microvm/vms/<id>, or
 # $XDG_RUNTIME_DIR/microvm-<ns>/vms/<id> for a launch with MICROVM_NAMESPACE=<ns> (see
-# "Namespace" and "Instance dir" in flake.nix). Its instance.json says what the
+# "Namespace" and "Instance dir" in scripts/launcher/). Its instance.json says what the
 # launch is; its lock, held by the launcher and QEMU until both have gone, says
 # whether it is still running — a dir whose lock is free is one a killed
 # launcher left.

@@ -19,7 +19,8 @@
 #              watcher's stop that long before it becomes a session of its own;
 #              SETSID_STUBBORN=1 makes the stop one whose descendant takes a
 #              second to end once told to (SETSID_STUBBORN=ignore: one that
-#              ignores TERM, and ends only when killed).
+#              ignores TERM, and ends only when killed); once that is under
+#              way, its process group is in stop-running.
 { pkgs, runner }:
 
 rec {
@@ -65,13 +66,14 @@ rec {
   # The egress proxy runs for real (it needs no privileges and listens on
   # loopback), so a sealed launch gets its portfile and audit log; the
   # launcher's environment already holds what --setenv would pass.
-  case "$1" in */bin/egress-proxy)
+  # So does the host-loopback canary, which the launcher waits for on its port.
+  case "$1" in */bin/egress-proxy|*-host-loopback-canary)
     "$@" > "$LOG/$unit.log" 2>&1 </dev/null &
     echo $! > "$LOG/$unit.pid"
     exit 0 ;;
   esac
   for a in "$@"; do case "$a" in --socket-path=*) sock="''${a#--socket-path=}" ;; esac; done
-  ${pkgs.socat}/bin/socat UNIX-LISTEN:"$sock",fork /dev/null &
+  ${pkgs.socat}/bin/socat UNIX-LISTEN:"$(printf '%s' "$sock" | ${pkgs.gnused}/bin/sed -e 's/[^[:alnum:]/._-]/\\&/g')",fork /dev/null &
   echo $! > "$LOG/$unit.pid"
   EOF
   # setsid: the real one, after SETSID_DELAY seconds if that is set — a stop
@@ -92,6 +94,8 @@ rec {
   (
     exec 3<> "$STUBS/never"
     if [ "''${SETSID_STUBBORN:-}" = ignore ]; then trap "" TERM; else trap 'sleep 1; exit 0' TERM; fi
+    # under way, in a session of its own: its group, for a test to wait for
+    echo $$ > "$LOG/stop-running"
     # bounded, so that a launcher that fails to kill it leaves nothing for long
     for _ in $(seq 300); do read -t 0.1 -u 3 || true; done
   ) &
@@ -111,6 +115,7 @@ rec {
   cat > $STUBS/qemu <<'EOF'
   #!${pkgs.bash}/bin/bash
   cat "$1" > "$LOG/qemu.sh"
+  umask > "$LOG/umask"
   dir=$(sed -n 's/^--shared-dir=//p' "$LOG"/*-guest.args)
   echo "$dir" > "$LOG/exported"
   cp -a "$dir" "$LOG/boot"
@@ -125,8 +130,8 @@ rec {
   # power button or quit — the button is ignored with QMP_IGNORE_POWERDOWN=1,
   # as by a guest that does not react to it. Each command goes to $LOG/qmp.
   if [ -n "''${QMP:-}" ]; then
-    qmp=$(grep -o -- '-qmp unix:[^,]*' "$LOG/qemu.sh" | head -1); qmp="''${qmp#-qmp unix:}"
-    ${pkgs.socat}/bin/socat UNIX-LISTEN:"$qmp",fork EXEC:"$STUBS/qmp" &
+    qmp=$(grep -o -- "-qmp 'unix:[^']*" "$LOG/qemu.sh" | head -1); qmp="''${qmp#"-qmp 'unix:"}"
+    ${pkgs.socat}/bin/socat UNIX-LISTEN:"$(printf '%s' "$qmp" | ${pkgs.gnused}/bin/sed -e 's/[^[:alnum:]/._-]/\\&/g')",fork EXEC:"$STUBS/qmp" &
     listener=$!
   fi
   touch "$LOG/started"
@@ -142,6 +147,11 @@ rec {
   echo '{"QMP": {"version": {}, "capabilities": []}}'
   while IFS= read -r line; do
     echo "$line" >> "$LOG/qmp"
+    # QMP_OBJECT_GONE=1: object-del finds nothing, as when an earlier one
+    # took the object off and its reply was lost.
+    case "$line" in *object-del*) if [ -n "''${QMP_OBJECT_GONE:-}" ]; then
+      echo "{\"error\": {\"class\": \"GenericError\", \"desc\": \"object 'egress-dump' not found\"}}"; continue
+    fi ;; esac
     echo '{"return": {}}'
     case "$line" in
       *system_powerdown*) [ -n "''${QMP_IGNORE_POWERDOWN:-}" ] || touch "$LOG/powered-off" ;;

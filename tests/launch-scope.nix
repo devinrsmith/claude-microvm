@@ -1,16 +1,18 @@
-# The launch scope (flake.nix, "Launch scope"), against a real systemd --user.
+# The launch scope (scripts/launcher/10-scope.sh, "Launch scope"), against a
+# real systemd --user.
 #
 # tests/instance-share.nix checks, with systemd-run stubbed, that the launcher
 # asks for a scope and binds its daemons to it. Whether that does anything is
 # up to systemd, so here it runs for real: a NixOS VM with a lingering user,
 # the built launcher started from a login session as it would be from a
-# terminal, real systemd-run, real virtiofsd and passt. Only QEMU is replaced, by a
-# stand-in that stays up — as a VM would — until told to exit.
+# terminal, real systemd-run, real virtiofsd, passt and the host-loopback
+# canary. Only QEMU is replaced, by a stand-in that stays up — as a VM would —
+# until told to exit.
 #
 #   - the launcher and its "VM" run in the launch scope, which with the three
-#     virtiofsd units and passt makes up the launch's own slice, nested in
-#     claude_microvm.slice; the units are bound to the scope, described, and
-#     tagged in the journal with the launch's ID;
+#     virtiofsd units, passt and the canary makes up the launch's own slice,
+#     nested in claude_microvm.slice; the units are bound to the scope,
+#     described, and tagged in the journal with the launch's ID;
 #   - stopping that slice stops the whole launch, and its cleanup runs;
 #   - killing the launcher with SIGKILL, which no trap sees, leaves the daemons
 #     running while the VM does, and systemd stops them when it exits;
@@ -53,7 +55,7 @@ let
   # SIGTERM takes the QMP listener with it, as QEMU's own socket goes with it.
   fakeQemu = pkgs.writeShellScript "fake-qemu" ''
     echo $$ > "$FAKE_QEMU_PID"
-    qmp=$(grep -o -- '-qmp unix:[^,]*' "$1" | head -1); qmp="''${qmp#-qmp unix:}"
+    qmp=$(grep -o -- "-qmp 'unix:[^']*" "$1" | head -1); qmp="''${qmp#"-qmp 'unix:"}"
     ${pkgs.socat}/bin/socat UNIX-LISTEN:"$qmp",fork EXEC:${qmpResponder} &
     listener=$!
     trap 'kill $listener 2>/dev/null; exit 143' TERM
@@ -126,8 +128,9 @@ pkgs.testers.runNixOSTest {
         return {line.split()[0] for line in out.splitlines() if line.strip()}
 
     def daemons(inst):
-        # The three virtiofsd, and passt: EGRESS_POLICY is open here.
-        return [inst["units"][k] for k in ("work", "agentHome", "guest", "net")]
+        # The three virtiofsd, passt and the host-loopback canary:
+        # EGRESS_POLICY is open here.
+        return [inst["units"][k] for k in ("work", "agentHome", "guest", "net", "loopbackCanary")]
 
     def wait_stopped(unit):
         machine.wait_until_fails(user(f"is-active --quiet {unit}"), timeout=timedelta(seconds=60))
@@ -216,9 +219,45 @@ pkgs.testers.runNixOSTest {
         for u in daemons(inst):
             wait_stopped(u)
 
+    with subtest("microvm-stop, with the instance dir's rename failing: the fallback still removes it"):
+        inst, d, qemu = launch(7, no_rename=True)
+        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
+        assert f"{inst['id']} stopped" in out, out
+        # Only the rmdir is left after the lock goes, so the dir may still be
+        # there for that moment; what matters is that it, and its env, go.
+        machine.wait_until_fails(f"test -e {d}", timeout=timedelta(seconds=10))
+
+    # Something in guest/ the user cannot remove: a directory of root's, with
+    # a file in it. (A file alone would not do: the instance dirs are sticky,
+    # but the user owns them, and the owner may remove anything in them.)
+    def stuck(d):
+        machine.succeed(f"mkdir {d}/guest/stuck && touch {d}/guest/stuck/f")
+
+    with subtest("what the cleanup cannot remove, it reports"):
+        inst, d, qemu = launch(8)
+        stuck(d)
+        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
+        assert f"{inst['id']} stopped" in out, out
+        machine.succeed(f"test ! -e {d}")
+        machine.wait_until_succeeds(
+            f"grep -q 'could not remove {ROOT}/vms/.gone-.* — it may still hold' /tmp/launch8.log",
+            timeout=timedelta(seconds=10))
+        machine.succeed(f"rm -rf {ROOT}/vms/.gone-*")
+
+    with subtest("what the fallback cannot remove, it reports, and it keeps the lock"):
+        inst, d, qemu = launch(9, no_rename=True)
+        stuck(d)
+        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
+        assert f"{inst['id']} stopped" in out, out
+        machine.wait_until_succeeds(
+            f"grep -qF 'could not remove {d} — it may still hold' /tmp/launch9.log",
+            timeout=timedelta(seconds=10))
+        machine.succeed(f"test -e {d}/lock")
+        machine.succeed(f"rm -rf {d}")
+
     with subtest("MICROVM_NAMESPACE: units, slices and instance dir under the namespace"):
         NS = "custom-namespace"
-        inst, d, qemu = launch(7, ns=NS)
+        inst, d, qemu = launch(10, ns=NS)
         scope, slice, lid = inst["units"]["scope"], inst["slice"], inst["id"]
         assert d == f"/run/user/1000/microvm-{NS}/vms/{lid}", d
         assert inst["namespace"] == NS, inst
@@ -238,7 +277,7 @@ pkgs.testers.runNixOSTest {
         # Nothing of it in the default namespace's names or root.
         assert not units_named(f"claude_microvm-{lid}*"), units_named(f"claude_microvm-{lid}*")
         machine.fail(f"test -e {ROOT}/vms/{lid}")
-        machine.succeed(f"grep -qF 'stop: MICROVM_NAMESPACE={NS} ' /tmp/launch7.log && grep -qF 'microvm-stop {lid}' /tmp/launch7.log")
+        machine.succeed(f"grep -qF 'stop: MICROVM_NAMESPACE={NS} ' /tmp/launch10.log && grep -qF 'microvm-stop {lid}' /tmp/launch10.log")
 
     with subtest("microvm-list and microvm-stop find a namespaced launch in its namespace only"):
         machine.fail(alice("${runner}/bin/microvm-list --json") + f" | grep -q {lid}")
@@ -258,42 +297,6 @@ pkgs.testers.runNixOSTest {
         assert "is not a namespace" in out, out
         machine.fail("ls -d /run/user/1000/Custom--Namespace")
         assert not units_named("Custom*"), units_named("Custom*")
-
-    with subtest("microvm-stop, with the instance dir's rename failing: the fallback still removes it"):
-        inst, d, qemu = launch(8, no_rename=True)
-        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
-        assert f"{inst['id']} stopped" in out, out
-        # Only the rmdir is left after the lock goes, so the dir may still be
-        # there for that moment; what matters is that it, and its env, go.
-        machine.wait_until_fails(f"test -e {d}", timeout=timedelta(seconds=10))
-
-    # Something in guest/ the user cannot remove: a directory of root's, with
-    # a file in it. (A file alone would not do: the instance dirs are sticky,
-    # but the user owns them, and the owner may remove anything in them.)
-    def stuck(d):
-        machine.succeed(f"mkdir {d}/guest/stuck && touch {d}/guest/stuck/f")
-
-    with subtest("what the cleanup cannot remove, it reports"):
-        inst, d, qemu = launch(9)
-        stuck(d)
-        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
-        assert f"{inst['id']} stopped" in out, out
-        machine.succeed(f"test ! -e {d}")
-        machine.wait_until_succeeds(
-            f"grep -q 'could not remove {ROOT}/vms/.gone-.* — it may still hold' /tmp/launch9.log",
-            timeout=timedelta(seconds=10))
-        machine.succeed(f"rm -rf {ROOT}/vms/.gone-*")
-
-    with subtest("what the fallback cannot remove, it reports, and it keeps the lock"):
-        inst, d, qemu = launch(10, no_rename=True)
-        stuck(d)
-        out = machine.succeed(alice(f"{STOP} {inst['id']}"))
-        assert f"{inst['id']} stopped" in out, out
-        machine.wait_until_succeeds(
-            f"grep -qF 'could not remove {d} — it may still hold' /tmp/launch10.log",
-            timeout=timedelta(seconds=10))
-        machine.succeed(f"test -e {d}/lock")
-        machine.succeed(f"rm -rf {d}")
 
     with subtest("a VM that exits normally leaves nothing"):
         inst, d, qemu = launch(3)

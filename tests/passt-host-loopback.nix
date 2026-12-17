@@ -17,12 +17,21 @@
 #     resolver), over IPv4 and over IPv6; filter-dump on the passt netdev
 #     records the session, and egress-report reads it; passt ends with QEMU.
 #
+# In each, the guest also runs the agent VM's boot-time host-loopback check
+# (microvm-policy's host-loopback-probe, #62) against the launcher's own
+# canary (mkLoopbackCanary) on the host's loopback, through 10.0.2.2 and
+# fec0::2: it fails (the agent would not start) under slirp and under passt
+# without --no-map-gw — the mapping restored without HOST_LOOPBACK=1 — and
+# passes under sealed slirp and under passt as the unsealed modes run.
+#
 # What it cannot show is the launcher's own wiring — that it starts passt
 # with these lists and points QEMU at it: tests/net-backend.nix.
-{ pkgs, lib, qemu, passtArgs, passtNoHostLoopback, egressReport }:
+{ pkgs, lib, qemu, passtArgs, passtNoHostLoopback, egressReport, hostLoopbackCanary, hostLoopbackProbe }:
 
 let
-  guest = import ./lib/probe-guest.nix { inherit pkgs; };
+  guest = import ./lib/probe-guest.nix { inherit pkgs hostLoopbackProbe; };
+  # The canary's port on the host; the launcher picks a free one.
+  canaryPort = 50123;
   # A one-line HTTP answer, for socat to serve.
   answer = text: pkgs.writeShellScript "answer-${text}" ''
     read -r _
@@ -40,7 +49,7 @@ let
   # line; passt, when it is one, started as the launcher starts it.
   run = pkgs.writeShellScript "probe-run" ''
     set -u
-    mode=$1 probes=$2 pcap=''${3:-}
+    mode=$1 probes=$2 pcap=''${3:-} checks=''${4:-}
     sock=$(mktemp -u /tmp/passt-XXXXXX.sock)
     passt_pid=""
     case $mode in
@@ -57,15 +66,25 @@ let
     esac
     dump=()
     [ -n "$pcap" ] && dump=(-object "filter-dump,id=egress-dump,netdev=usernet,file=$pcap,maxlen=4096")
-    # Generous: on a CI runner without KVM the test VM is emulated and this
-    # guest is emulated inside it, around fifteen times slower than nested
-    # emulation under KVM (minutes per boot, where it takes half a minute).
+    # Emulated (accel=tcg), always: 30 to 50 seconds a boot in a test VM
+    # with KVM. With KVM the test VM usually has a /dev/kvm of its own, and
+    # this guest would run under KVM nested two deep, three on a CI runner,
+    # which is itself a VM: 10 to 46 seconds a boot here, but 700 to over
+    # 1500 on CI's runners (#78), with /dev/kvm on all of them. Emulation
+    # does not depend on how well the machine nests. The bound is over ten
+    # times the slowest boot. (A test VM that is itself emulated is stopped
+    # before any boot: see the test script.)
+    # The whole guest is its initramfs, unpacked into memory, and the
+    # host-loopback check's closure (iproute2 since microvm-policy v0.9.1)
+    # takes about 100 MiB of it: 256 MiB failed to unpack it. A panic
+    # reboots, which -no-reboot turns into QEMU ending, at once rather than
+    # at the timeout.
     _t0=$(date +%s)
-    timeout 1500 ${qemu}/bin/qemu-system-x86_64 -machine q35,accel=kvm:tcg -m 256 \
+    timeout 600 ${qemu}/bin/qemu-system-x86_64 -machine q35,accel=tcg -m 512 \
       -nographic -no-reboot -nodefaults -serial stdio \
       -sandbox on,obsolete=deny,resourcecontrol=deny \
       -kernel ${guest}/bzImage -initrd ${guest}/initrd \
-      -append "console=ttyS0 quiet probe=$probes" \
+      -append "console=ttyS0 quiet panic=-1 probe=$probes''${checks:+ check=$checks}" \
       -netdev "$netdev" -device virtio-net-pci,netdev=usernet ''${dump[@]+"''${dump[@]}"} 2>&1 | tr -d '\r'
     echo "== guest ran $(( $(date +%s) - _t0 ))s"
     if [ -n "$passt_pid" ]; then
@@ -94,7 +113,14 @@ pkgs.testers.runNixOSTest {
     networking.hosts.${nodes.outside.networking.primaryIPAddress} = [ "outside.test" ];
     networking.hosts.${nodes.outside.networking.primaryIPv6Address} = [ "outside.test" ];
     systemd.services = listen "lo4" "TCP4-LISTEN:8080,bind=127.0.0.1" "host-lo-v4"
-      // listen "lo6" "TCP6-LISTEN:8080,bind=[::1],ipv6only=1" "host-lo-v6";
+      // listen "lo6" "TCP6-LISTEN:8080,bind=[::1],ipv6only=1" "host-lo-v6"
+      // {
+        # The launcher's canary, on 127.0.0.1 and ::1, as it runs it.
+        canary = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig.ExecStart = "${hostLoopbackCanary} ${toString canaryPort} 6";
+        };
+      };
   };
 
   nodes.outside = { ... }: {
@@ -112,22 +138,45 @@ pkgs.testers.runNixOSTest {
     GW4, GW6, DNS4 = "http://10.0.2.2:8080/", "http://[fec0::2]:8080/", "http://10.0.2.3:8080/"
     BYNAME, OUT4, OUT6 = "http://outside.test:8080/", "http://${out4}:8080/", "http://[${out6}]:8080/"
     PROBES = ",".join([GW4, GW6, DNS4, BYNAME, OUT4, OUT6])
+    CHECKS = "10.0.2.2:${toString canaryPort},[fec0::2]:${toString canaryPort}"
 
     def boot(mode, pcap=""):
-        out = host.succeed("su alice -c " + shlex.quote(f"${run} {mode} {PROBES} {pcap}"))
+        out = host.succeed("su alice -c " + shlex.quote(f"${run} {mode} {PROBES} '{pcap}' {CHECKS}"))
         print(out)
         assert "== done" in out, f"{mode}: the probe guest did not finish"
         return dict(re.findall(r"^PROBE (\S+) => \[(.*)\]$", out, re.M)), out
 
+    def check(out):
+        # The guest's host-loopback check: 0 passed, 1 a target answered.
+        m = re.search(r"^CHECK rc=(\d+) \[(.*)\]$", out, re.M)
+        assert m, "the guest did not run the host-loopback check"
+        return int(m.group(1)), m.group(2)
+
     def reaches_host(got, url):
         return "host-lo" in got[url]
 
+    # Emulation inside emulation is out of reach: with the test VM itself
+    # emulated (no KVM on the machine running the test), each probe guest
+    # boot would take many times its timeout. Rather than fail after the
+    # four timeouts, stop here and say what to do. systemd-detect-virt says
+    # kvm under KVM and qemu under QEMU's emulation.
+    host.start()
+    virt = host.execute("systemd-detect-virt")[1].strip()
+    assert virt != "qemu", (
+        "the test VM runs emulated (systemd-detect-virt: qemu), so the probe guests "
+        "would be emulated inside it, a hundred times slower than with KVM and past "
+        "every timeout. Build checks.x86_64-linux.passt-host-loopback on a machine "
+        "with KVM and push the result to the cache: "
+        "nix build --print-out-paths .#checks.x86_64-linux.passt-host-loopback | cachix push nix-gizmos"
+    )
     start_all()
     host.wait_for_unit("lo4.service"); host.wait_for_unit("lo6.service")
     host.wait_for_unit("systemd-resolved.service")
     outside.wait_for_unit("web4.service"); outside.wait_for_unit("web6.service")
     host.wait_until_succeeds("curl -sf http://127.0.0.1:8080/ | grep -q host-lo-v4")
     host.wait_until_succeeds("curl -sf 'http://[::1]:8080/' | grep -q host-lo-v6")
+    host.wait_for_unit("canary.service")
+    host.wait_until_succeeds("bash -c 'exec 3<>/dev/tcp/127.0.0.1/${toString canaryPort}' && bash -c 'exec 3<>/dev/tcp/::1/${toString canaryPort}'")
     host.wait_until_succeeds("curl -sf http://outside.test:8080/ | grep -q outside")
     host.succeed("grep -q '^nameserver 127.0.0.53' /etc/resolv.conf")
     # The test VM's own eth0 (the driver's user-mode network) takes router
@@ -138,18 +187,26 @@ pkgs.testers.runNixOSTest {
     host.succeed("sysctl -w net.ipv6.conf.eth0.accept_ra=0 && ip -6 route flush dev eth0 proto ra")
 
     with subtest("slirp, as the unsealed modes ran before: the gateway is the host's loopback, v4 and v6"):
-        got, _ = boot("slirp")
+        got, out = boot("slirp")
         assert got[GW4].startswith("host-lo-v4"), got[GW4]
         assert got[GW6].startswith("host-lo-v6"), got[GW6]
+        rc, said = check(out)
+        assert rc == 1 and "10.0.2.2:${toString canaryPort}" in said and "[fec0::2]:${toString canaryPort}" in said, \
+            f"slirp: the host-loopback check did not fail on both: rc {rc}, {said}"
 
     with subtest("slirp with restrict=on, as the sealed modes run: it is not"):
-        got, _ = boot("slirp-sealed")
+        got, out = boot("slirp-sealed")
         assert not reaches_host(got, GW4) and not reaches_host(got, GW6), got
+        assert check(out)[0] == 0, f"sealed slirp: the host-loopback check failed: {check(out)}"
 
     with subtest("passt with HOST_LOOPBACK=1: it is again (the probe can tell)"):
         got, out = boot("passt-reach")
         assert got[GW4].startswith("host-lo-v4"), got[GW4]
         assert got[GW6].startswith("host-lo-v6"), got[GW6]
+        # The mapping back without HOST_LOOPBACK=1 is what the check is for.
+        rc, said = check(out)
+        assert rc == 1 and "10.0.2.2:${toString canaryPort}" in said and "[fec0::2]:${toString canaryPort}" in said, \
+            f"passt without --no-map-gw: the host-loopback check did not fail on both: rc {rc}, {said}"
         assert "== passt ended" in out, "passt outlived QEMU"
 
     with subtest("passt, as the unsealed modes run: the host's loopback is out of reach, the outside is not"):
@@ -159,6 +216,7 @@ pkgs.testers.runNixOSTest {
         assert got[BYNAME].startswith("outside-v4"), f"by name: {got[BYNAME]}"
         assert got[OUT4].startswith("outside-v4"), got[OUT4]
         assert got[OUT6].startswith("outside-v6"), got[OUT6]
+        assert check(out)[0] == 0, f"passt: the host-loopback check failed: {check(out)}"
         assert "inet 10.0.2.15/24" in out and "default via 10.0.2.2" in out and "nameserver 10.0.2.3" in out, \
             "the guest's network is not slirp's layout"
         assert "== passt ended" in out, "passt outlived QEMU"

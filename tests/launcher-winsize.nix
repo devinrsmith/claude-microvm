@@ -1,5 +1,6 @@
-# The launcher sends its terminal's size to the guest (flake.nix, "The
-# terminal's size"; the guest's side is tests/console-size.nix). The built
+# The launcher sends its terminal's size to the guest
+# (scripts/launcher/80-run.sh, "The terminal's size"; the guest's side is
+# tests/console-size.nix). The built
 # launcher runs on a pseudo-terminal, with systemd stubbed and QEMU replaced by
 # a stub that stays up (tests/lib/stubbed-launcher.nix); the test resizes the
 # terminal from outside, as a window manager does, and reads what reaches the
