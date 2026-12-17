@@ -141,7 +141,7 @@
           --argjson pid "$$" --arg flavor @av:agentNameArg@ \
           --arg name "$NAME" --arg vmId "$VM_ID" --arg id "$ID" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
           --arg work "$WORK" --arg agentHome "$AGENT_DIR" --arg agentHomeMode "$AGENT_HOME_MODE" --arg guest "$INSTANCE_GUEST" \
-          --arg egressPolicy "$EGRESS_POLICY" --arg namespace "$NAMESPACE" --arg context "$CONTEXT" \
+          --arg egressPolicy "$EGRESS_POLICY" --arg namespace "$NAMESPACE" --arg context "$CONTEXT" --arg startDir "$START_DIR" \
           --arg qmp "$QMP_SOCK" --arg workSock "$SOCK" --arg agentHomeSock "$AGENT_SOCK" --arg guestSock "$GUEST_SOCK" \
           --arg scopeUnit "$_MICROVM_SCOPE" --arg slice "$SLICE" \
           --arg workUnit "$UNIT" --arg agentHomeUnit "$AGENT_UNIT" --arg guestUnit "$GUEST_UNIT" --arg egressUnit "$_EGRESS_UNIT_NAME" \
@@ -152,6 +152,7 @@
             shares: $shares,
             timeout: (if $timeout == 0 then null else {seconds: $timeout, graceSeconds: $timeoutGrace} end),
             context: (if $context == "" then null else $context end),
+            startDir: (if $startDir == "" then null else $startDir end),
             namespace: (if $namespace == "" then null else $namespace end),
             sockets: ({qmp: $qmp, work: $workSock, agentHome: $agentHomeSock, guest: $guestSock}
                       + (if $netSock == "" then {} else {net: $netSock} end)),

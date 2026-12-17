@@ -25,6 +25,9 @@
         if [ "$WORK_CACHE" != "auto" ]; then
           _cont "virtiofs cache: $WORK_CACHE"
         fi
+        if [ -n "$START_DIR" ]; then
+          _cont "the agent starts in $START_DIR"
+        fi
         _row "agent home" "" "$(_tilde "$AGENT_DIR") → /home/agent"
         if [ "$AGENT_HOME_MODE" = ephemeral ]; then
           _cont "this launch only: removed when it ends, CRI and store images with it"

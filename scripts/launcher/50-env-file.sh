@@ -23,6 +23,12 @@
         if [ -n "$CONTEXT" ]; then
           echo "MICROVM_CONTEXT_DIR=/run/microvm/context" >> "$INSTANCE_ENV"
         fi
+        # Where the guest starts the agent (checked at the top), set only when
+        # given, so the guest's default stays its own. %q: the guest sources
+        # this file, and a path may hold anything but a newline.
+        if [ -n "$START_DIR" ]; then
+          printf 'MICROVM_START_DIR=%q\n' "$START_DIR" >> "$INSTANCE_ENV"
+        fi
         # Read by microvm-policy's host-loopback-probe (after v0.8.1): where the
         # canary above would be, were the gateway still the host's loopback.
         # Each must not connect; the agent does not start if one does.

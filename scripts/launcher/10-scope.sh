@@ -69,6 +69,45 @@
           RUNTIME_NS="claude-microvm"
         fi
 
+        # --- Start directory ---
+        # MICROVM_START_DIR is the guest directory the agent starts in, /work
+        # when unset. Agents key per-project state on the directory they start
+        # in — sessions, what "continue" resumes, which instruction files load
+        # — so launches that share a project but work in different parts of
+        # it (a subdirectory, a git worktree under /work) each want their own.
+        #
+        # A guest path, absolute and plain: no `.` or `..` components, no
+        # empty ones, no trailing slash — the spelling is the agent's key, so
+        # two spellings of one directory would be two keys. One under /work is
+        # checked against WORK_DIR here, before anything starts, since a
+        # mistyped one would otherwise surface only in the guest. Anywhere
+        # else — /home/agent, the guest share — the guest checks when it
+        # starts the agent, and refuses there.
+        START_DIR=""
+        if [ -n "${MICROVM_START_DIR:-}" ]; then
+          START_DIR="$MICROVM_START_DIR"
+          _START_PLAIN=1
+          case "$START_DIR" in
+            /) ;;
+            /*/|*//*|*/./*|*/.|*/../*|*/..) _START_PLAIN=0 ;;
+            /*) ;;
+            *) _START_PLAIN=0 ;;
+          esac
+          if [ "$_START_PLAIN" = 0 ] || [[ "$START_DIR" == *$'\n'* ]]; then
+            echo "error: MICROVM_START_DIR=$START_DIR is not a plain absolute guest path:" >&2
+            echo "       it must start with /, with no '.', '..' or empty components and no trailing /" >&2
+            exit 1
+          fi
+          case "$START_DIR" in
+            /work|/work/*)
+              if [ ! -d "$WORK${START_DIR#/work}" ]; then
+                echo "error: MICROVM_START_DIR=$START_DIR is not a directory in WORK_DIR ($WORK${START_DIR#/work})" >&2
+                exit 1
+              fi
+              ;;
+          esac
+        fi
+
         # --- Launch scope and slice ---
         # Every systemd --user unit of a launch shares one stem,
         # <ns>-<id>, and sits in its own slice of that name, nested in

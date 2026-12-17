@@ -83,6 +83,10 @@ let
       docDefault = "(`claude_microvm` / `claude-microvm`)";
       help = "The prefix of the launch's systemd units and runtime directory.";
       doc = "Prefix for the launch's systemd units and runtime directory, e.g. `custom-namespace` → `custom-namespace-<id>.*` in `custom.slice`, `$XDG_RUNTIME_DIR/microvm-custom-namespace/vms/<id>/`. Lowercase words joined by single dashes; only the socket paths under it bound its length — see [Namespaces](#namespaces)"; }
+    { name = "MICROVM_START_DIR"; type = "string"; check = "launcher"; sources = "any";
+      docDefault = "`/work`";
+      help = "The guest directory the agent starts in.";
+      doc = "Guest directory the agent starts in, e.g. `/work/tasks/fix-parser`. Absolute, with no `.`, `..` or empty components; one under `/work` must exist in `WORK_DIR` — see [Start directory](#start-directory)"; }
     { name = "MICROVM_CONTEXT"; type = "path"; check = "launcher"; sources = "project-path";
       docDefault = "(none)";
       help = "A host file or directory copied, read-only, to /run/microvm/context for this launch alone.";
